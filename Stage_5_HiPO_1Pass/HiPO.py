@@ -1,282 +1,140 @@
-from transformers import AutoTokenizer, AutoModelForCausalLM
 import torch
-from logger import logger
 import torch.nn.functional as F
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+# Order of the segments in a response, of the stage weights, and of the returned loss components.
+COMPONENTS = ("Rq", "Mt", "Ra")
+
 
 class HierarchicalPreferenceOptimization:
-    def __init__(self, BETA, DEVICE='cuda', LR=1e-5, MAX_LEN=512):
+    """DPO on the full response plus DPO on each of its segments (Rq, Mt, Ra)."""
+
+    def __init__(self, BETA, PROMPT_TEMPLATE, DEVICE='cuda', MAX_LEN=2048, PARAM_DTYPE=torch.float32):
         self.beta = BETA
+        self.prompt_template = PROMPT_TEMPLATE  # must contain {query}; same string as at evaluation
         self.device = DEVICE
-        self.lr = LR
         self.max_len = MAX_LEN
+        self.param_dtype = PARAM_DTYPE
 
-    def set_models(self, MODEL_NAME):
-        # sets tokenizer, reference model, policy model, and optimizer
-        self.tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
-        self.tokenizer.pad_token = self.tokenizer.eos_token
+    # ---------- models ----------
+
+    def load_reference(self, MODEL_NAME):
+        """Load the tokenizer and the frozen reference model. Needed once per run."""
+        self.model_name = MODEL_NAME
+        self.load_tokenizer(MODEL_NAME)
         self.ref_model = AutoModelForCausalLM.from_pretrained(MODEL_NAME, dtype=torch.bfloat16).to(self.device)
-        self.ref_model.eval()  # Reference model should be in eval mode
-        self.ref_model.config.use_cache = False
-        self.ref_model.gradient_checkpointing_enable()
-        for param in self.ref_model.parameters():
-            param.requires_grad = False  # Freeze reference model
+        self.ref_model.eval()
+        self.ref_model.requires_grad_(False)
 
-        self.policy_model = AutoModelForCausalLM.from_pretrained(MODEL_NAME,dtype=torch.bfloat16).to(self.device)
+    def load_tokenizer(self, MODEL_NAME):
+        self.tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+        if self.tokenizer.pad_token is None:
+            self.tokenizer.pad_token = self.tokenizer.eos_token
+
+    def reset_policy(self, lr):
+        """(Re)start the policy from the base model with a fresh optimizer."""
+        self.policy_model = self.policy_optimizer = None  # free the old one before loading
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        self.policy_model = AutoModelForCausalLM.from_pretrained(self.model_name, dtype=self.param_dtype).to(self.device)
         self.policy_model.config.use_cache = False
-        self.policy_model.gradient_checkpointing_enable()
-        self.policy_model.train()  # Policy model should be in train mode
-        self.policy_optimizer = torch.optim.AdamW(self.policy_model.parameters(), lr=self.lr) 
-        torch.autograd.set_detect_anomaly(True)
+        self.policy_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        self.policy_model.train()
+        self.policy_optimizer = torch.optim.AdamW(self.policy_model.parameters(), lr=lr)
 
-    def collate_fn(self,batch):
-        prompt_inputs = self.tokenizer([b['query'] for b in batch], return_tensors="pt", padding=True, truncation=True, max_length=self.max_len)
-        # for span calculation
-        Rq_a = self.tokenizer([b['Rq_a'] for b in batch], return_tensors="pt", padding=True)
-        Mt_a = self.tokenizer([b['Mt_a'] for b in batch], return_tensors="pt", padding=True)
-        Ra_a = self.tokenizer([b['Ra_a'] for b in batch], return_tensors="pt", padding=True)
-        y_a_lengths = [
-            Rq_a["attention_mask"].sum(dim=1).tolist(),
-            Mt_a["attention_mask"].sum(dim=1).tolist(),
-            Ra_a["attention_mask"].sum(dim=1).tolist()
-        ]
-        Rq_a_span = [
-            (0, y_a_lengths[0][i])
-            for i in range(len(batch))
-        ]
-        Mt_a_span = [
-            (y_a_lengths[0][i], y_a_lengths[0][i]+y_a_lengths[1][i])
-            for i in range(len(batch))
-        ]
-        Ra_a_span = [
-            ( y_a_lengths[0][i]+y_a_lengths[1][i],  y_a_lengths[0][i]+y_a_lengths[1][i]+y_a_lengths[2][i])
-            for i in range(len(batch))
-        ]
+    def set_lr(self, lr):
+        for group in self.policy_optimizer.param_groups:
+            group['lr'] = lr
 
-        Rq_b = self.tokenizer([b['Rq_b'] for b in batch], return_tensors="pt",padding=True)
-        Mt_b = self.tokenizer([b['Mt_b'] for b in batch], return_tensors="pt",padding=True)
-        Ra_b = self.tokenizer([b['Ra_b'] for b in batch], return_tensors="pt",padding=True)
-        y_b_lengths = [
-            Rq_b["attention_mask"].sum(dim=1).tolist(),
-            Mt_b["attention_mask"].sum(dim=1).tolist(),
-            Ra_b["attention_mask"].sum(dim=1).tolist()
-        ]
-        Rq_b_span = [
-            (0, y_b_lengths[0][i])
-            for i in range(len(batch))
-        ]
-        Mt_b_span = [
-            (y_b_lengths[0][i], y_b_lengths[0][i]+y_b_lengths[1][i])
-            for i in range(len(batch))
-        ]
-        Ra_b_span = [
-            ( y_b_lengths[0][i]+y_b_lengths[1][i],  y_b_lengths[0][i]+y_b_lengths[1][i]+y_b_lengths[2][i])
-            for i in range(len(batch))
-        ]
-        # joined tokeniation might be different from individual tokenization due to truncation/padding
-        output_a = self.tokenizer([b['new_output_a'] for b in batch], return_tensors="pt", padding=True, truncation=True, max_length=self.max_len)
-        output_b = self.tokenizer([b['new_output_b'] for b in batch], return_tensors="pt", padding=True, truncation=True, max_length=self.max_len)
-        
+    # ---------- data ----------
+
+    def encode(self, query, segments):
+        """Tokenize prompt + response once and label every response token with its segment.
+
+        Returns input_ids, response_mask and component (0 = prompt, separator or EOS,
+        1..3 = index into COMPONENTS + 1).
+        """
+        prompt_ids = self.tokenizer(self.prompt_template.format(query=query))['input_ids']
+
+        text, bounds = "", []
+        for segment in segments:
+            text += "\n"
+            bounds.append((len(text), len(text) + len(segment)))
+            text += segment
+        encoded = self.tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
+
+        component = []
+        for start, end in encoded['offset_mapping']:
+            owner = next((i + 1 for i, (s, e) in enumerate(bounds) if start < e and end > s), 0)
+            component.append(owner)
+
+        # EOS is part of the full response, so the model is trained to stop
+        response_ids = encoded['input_ids'] + [self.tokenizer.eos_token_id]
         return {
-            "query": {k: v.to(self.device) for k, v in prompt_inputs.items()},
-            "output_a": {k: v.to(self.device) for k, v in output_a.items()},
-            "output_b": {k: v.to(self.device) for k, v in output_b.items()},
-            "Ra_a_span": Ra_a_span,
-            "Mt_a_span": Mt_a_span,
-            "Rq_a_span": Rq_a_span,
+            "input_ids": prompt_ids + response_ids,
+            "response_mask": [0] * len(prompt_ids) + [1] * len(response_ids),
+            "component": [0] * len(prompt_ids) + component + [0],
+        }
 
-            "Ra_b_span": Ra_b_span,
-            "Mt_b_span": Mt_b_span,
-            "Rq_b_span": Rq_b_span
-        } | {k:[b[k] for b in batch] for k in batch[0].keys() if k not in ['query', 'output_a', 'output_b']}
+    def encode_pair(self, entry):
+        """Encode a dataset row into chosen/rejected, or None if either exceeds max_len."""
+        pair = {
+            side: self.encode(entry['query'], [entry[f'{c}_{suffix}'] for c in COMPONENTS])
+            for side, suffix in (("chosen", "a"), ("rejected", "b"))
+        }
+        if max(len(seq['input_ids']) for seq in pair.values()) > self.max_len:
+            return None
+        return pair
 
-    def compute_log_prob_spans(self, model, input_ids, input_mask, output_ids, spans: list[list[int]], grad=True):
-        """
-        Compute log probabilities for spans in the output sequence
-        Returns: (total_log_probs, [M_log_probs, T_log_probs, A_log_probs])
-        """
-        with torch.set_grad_enabled(grad):
-            # Correct concatenation: input + output WITHOUT last token
-            inputs = torch.cat([input_ids, output_ids[:, :-1]], dim=1)
-            
-            # Create attention mask
-            if input_mask is not None:
-                output_mask = torch.ones_like(output_ids[:, :-1])
-                attention_mask = torch.cat([input_mask, output_mask], dim=1)
-            else:
-                attention_mask = torch.ones_like(inputs)
-            
-            # Labels: -100 for input, actual tokens for output
-            labels = inputs.clone()
-            labels[:, :input_ids.size(1)] = -100
-            # Forward pass
-            outputs = model(
-                input_ids=inputs,
-                attention_mask=attention_mask,
-                labels=labels
-            )
-        
-            # Get per-token losses
-            # loss_fct = torch.nn.CrossEntropyLoss(reduction='none')
-            shift_logits = outputs.logits[..., :-1, :].contiguous()
-            shift_labels = labels[..., 1:].contiguous()
-            losses = F.cross_entropy(
-                shift_logits.view(-1, shift_logits.size(-1)),
-                shift_labels.view(-1),
-                reduction='none'
-            ).view(shift_labels.shape)
-            
-            # Create mask for valid positions
-            valid_mask = (shift_labels != -100)
-            
-            # Total log probability for full output
-            total_log_probs = -(losses*valid_mask).sum(dim=1)
+    def collate_fn(self, batch):
+        return {side: self._pad([pair[side] for pair in batch]) for side in ("chosen", "rejected")}
 
-            # spans: [n, batch, 2]
-            span_log_probs = []
+    def _pad(self, sequences):
+        longest = max(len(seq['input_ids']) for seq in sequences)
 
-            n_spans = len(spans)       # 3
-            batch_size = len(spans[0]) # 2
+        def stack(key, fill):
+            return torch.tensor([seq[key] + [fill] * (longest - len(seq[key])) for seq in sequences], device=self.device)
 
-            for i in range(n_spans):  # For each span type (M, T, A)
-                span_mask = torch.zeros_like(valid_mask, dtype=torch.bool)
-                for b in range(batch_size):
-                    if len(spans[i][b]) < 2:
-                        continue
-                    s, e = spans[i][b]
-                    
-                    # Offset spans by the input length
-                    s = input_ids.size(1) + s
-                    e = input_ids.size(1) + e
+        lengths = torch.tensor([[len(seq['input_ids'])] for seq in sequences], device=self.device)
+        return {
+            "input_ids": stack('input_ids', self.tokenizer.pad_token_id),
+            # built from lengths, because the pad token can also be the EOS token
+            "attention_mask": (torch.arange(longest, device=self.device) < lengths).long(),
+            "response_mask": stack('response_mask', 0).bool(),
+            "component": stack('component', 0),
+        }
 
-                    # Clamp to avoid out-of-range
-                    s = max(s, input_ids.size(1))
-                    e = min(e, valid_mask.shape[1])
+    # ---------- losses ----------
 
-                    if s < e:
-                        span_mask[b, s:e] = True
+    def compute_log_probs(self, model, seq, grad=True):
+        """Summed log-probs per sequence: [Rq, Mt, Ra, full response], shape (4, batch)."""
+        device_type = torch.device(self.device).type
+        with torch.set_grad_enabled(grad), torch.autocast(device_type, dtype=torch.bfloat16):
+            logits = model(input_ids=seq['input_ids'], attention_mask=seq['attention_mask'], use_cache=False).logits
 
-                # span_log_probs.append(
-                #     -losses.masked_fill(~span_mask, 0).sum(dim=1)
-                # )
-                span_losses = losses * span_mask
-                span_log_probs.append(-span_losses.sum(dim=1))
+        # logits at position t predict token t+1
+        mask = seq['response_mask'][:, 1:]
+        labels = seq['input_ids'][:, 1:]
+        component = seq['component'][:, 1:]
+        # float32 is required: a bfloat16 sum of ~500 nats is only accurate to about 2 nats
+        token_log_probs = torch.zeros(labels.shape, dtype=torch.float32, device=labels.device)
+        token_log_probs[mask] = -F.cross_entropy(logits[:, :-1][mask].float(), labels[mask], reduction='none')
 
-            # print(f"Span {i} log probs: {span_log_probs[-1]}")
-            return total_log_probs, span_log_probs
-    
-    def hipo_loss(self, batch, Prompt_Instruction,beta,weights):
-        batch_size = batch['output_a']['input_ids'].size(0)
-        new_query = {}
-        new_query['input_ids'] = torch.cat([batch['query']['input_ids'], Prompt_Instruction['input_ids'].repeat(batch_size,1)], dim=1)
-        new_query['attention_mask'] = torch.cat([batch['query']['attention_mask'], Prompt_Instruction['attention_mask'].repeat(batch_size,1)], dim=1)
+        spans = [(token_log_probs * (component == i + 1)).sum(dim=1) for i in range(len(COMPONENTS))]
+        return torch.stack(spans + [token_log_probs.sum(dim=1)])
 
-        A_log_probs, [A_log_probs_M, A_log_probs_T, A_log_probs_A] = self.compute_log_prob_spans(
-            self.policy_model, 
-            input_ids=new_query['input_ids'],
-            input_mask=new_query['attention_mask'],
-            output_ids=batch['output_a']['input_ids'], 
-            spans=[ batch['Rq_a_span'], 
-                batch['Mt_a_span'],
-                batch['Ra_a_span'] ]
-        )
-        B_log_probs, [B_log_probs_M, B_log_probs_T, B_log_probs_A] = self.compute_log_prob_spans(
-            self.policy_model, 
-            input_ids=new_query['input_ids'],
-            input_mask=new_query['attention_mask'],
-            output_ids=batch['output_b']['input_ids'], 
-            spans=[ batch['Rq_b_span'], 
-                batch['Mt_b_span'],
-                batch['Ra_b_span'] ]
-        )
-    
-        A_log_probs_ref, [A_log_probs_M_ref, A_log_probs_T_ref, A_log_probs_A_ref] = self.compute_log_prob_spans(
-            self.ref_model, 
-            input_ids=new_query['input_ids'],
-            input_mask=new_query['attention_mask'],
-            output_ids=batch['output_a']['input_ids'], 
-            spans=[ batch['Rq_a_span'], 
-                batch['Mt_a_span'],
-                batch['Ra_a_span'] ],
-            grad=False
-        )
-        B_log_probs_ref, [B_log_probs_M_ref, B_log_probs_T_ref, B_log_probs_A_ref] = self.compute_log_prob_spans(
-            self.ref_model, 
-            input_ids=new_query['input_ids'],
-            input_mask=new_query['attention_mask'],
-            output_ids=batch['output_b']['input_ids'], 
-            spans=[ batch['Rq_b_span'], 
-                batch['Mt_b_span'],
-                batch['Ra_b_span'] ],
-            grad=False
-        )
-        # Advantge calculation = Policy - Reference
-        A_loss = A_log_probs - A_log_probs_ref
-        B_loss = B_log_probs - B_log_probs_ref
+    def hipo_loss(self, batch, weights):
+        """weights: [w_Rq, w_Mt, w_Ra, w_full]. Returns (loss, per-component losses of shape (4,))."""
+        advantage = {}
+        for side in ("chosen", "rejected"):
+            reference = self.compute_log_probs(self.ref_model, batch[side], grad=False)
+            advantage[side] = self.compute_log_probs(self.policy_model, batch[side]) - reference
 
-        A_loss_M = A_log_probs_M - A_log_probs_M_ref
-        A_loss_T = A_log_probs_T - A_log_probs_T_ref
-        A_loss_A = A_log_probs_A - A_log_probs_A_ref
+        component_losses = -F.logsigmoid(self.beta * (advantage["chosen"] - advantage["rejected"])).mean(dim=1)
+        weights = torch.as_tensor(weights, dtype=torch.float32, device=component_losses.device)
+        return (weights * component_losses).sum(), component_losses.detach()
 
-        B_loss_M = B_log_probs_M - B_log_probs_M_ref
-        B_loss_T = B_log_probs_T - B_log_probs_T_ref
-        B_loss_A = B_log_probs_A - B_log_probs_A_ref
-
-
-        # preferred - dispreferred
-        loss_M = (A_loss_M - B_loss_M)
-        loss_T = (A_loss_T - B_loss_T)
-        loss_A = (A_loss_A - B_loss_A)
-        loss_MTAS = (A_loss - B_loss)
-
-        w_M = weights[0]
-        w_T = weights[1]
-        w_A = weights[2]
-        w_MTAS = weights[3]
-
-        strength = 1.0
-        x1 = beta * loss_M +0.01
-        x1 = torch.clamp(x1, min=-20, max=20)  # avoid overflow
-        x2 = beta * loss_T +0.01
-        x2 = torch.clamp(x2, min=-20, max=20)  # avoid overflow
-        x3 = beta * loss_A +0.01
-        x3 = torch.clamp(x3, min=-20, max=20)  # avoid overflow
-        x4 = beta * loss_MTAS+0.01
-        x4 = torch.clamp(x4, min=-20, max=20)  # avoid overflow
-        loss_M = -strength * torch.nn.functional.logsigmoid(x1)
-        loss_T = -strength * torch.nn.functional.logsigmoid(x2)
-        loss_A = -strength * torch.nn.functional.logsigmoid(x3)
-        loss_MTAS = -strength * torch.nn.functional.logsigmoid(x4)
-
-        loss = loss_M*w_M + loss_T*w_T + loss_A*w_A + loss_MTAS*w_MTAS # Loss by Rq + Loss by Mt + Loss by Ra + Loss by complete Trace
-
-        loss = torch.mean(torch.clamp(loss, min=0.0))  # Ensure non-negative loss
-        # logger.info(f"Loss: {loss.item():.4f}")
-        return loss, (loss_M, loss_T, loss_A, loss_MTAS)
-    
-    def sft_loss(self, batch, Prompt_Instruction):
-        batch_size = batch['output_a']['input_ids'].size(0)
-        new_query = {}
-        new_query['input_ids'] = torch.cat(
-            [batch['query']['input_ids'], Prompt_Instruction['input_ids'].repeat(batch_size,1)],
-            dim=1
-        )
-        new_query['attention_mask'] = torch.cat(
-            [batch['query']['attention_mask'], Prompt_Instruction['attention_mask'].repeat(batch_size,1)],
-            dim=1
-        )
-
-        # Just maximize likelihood of the "preferred" output (output_a)
-        inputs = torch.cat([new_query['input_ids'], batch['output_a']['input_ids'][:, :-1]], dim=1)
-        attention_mask = torch.cat([new_query['attention_mask'], torch.ones_like(batch['output_a']['input_ids'][:, :-1])], dim=1)
-
-        labels = inputs.clone()
-        labels[:, :new_query['input_ids'].size(1)] = -100  # ignore prompt part
-        outputs = self.policy_model(
-            input_ids=inputs,
-            attention_mask=attention_mask,
-            labels=labels
-        )
-        loss = outputs.loss
-        loss = torch.mean(torch.clamp(loss, min=0.0))
-        # print(loss)
-        return loss
+    def sft_loss(self, batch):
+        """Mean per-token negative log-likelihood of the chosen response."""
+        chosen = batch["chosen"]
+        return -self.compute_log_probs(self.policy_model, chosen)[-1].sum() / chosen["response_mask"].sum()

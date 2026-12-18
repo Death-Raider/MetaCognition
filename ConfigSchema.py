@@ -1,66 +1,82 @@
 import json
+
+# https://huggingface.co/collections/ehristoforu/the-best-small-llm-instruct-models-669e89c6263d01888798cb7a
+ALLOWED_MODELS = [
+    # small
+    'microsoft/phi-2',
+    'Qwen/Qwen2-1.5B',
+    'TinyLlama/TinyLlama-1.1B-Chat-v1.0',
+    'Qwen/Qwen2.5-0.5B-Instruct',
+    'Qwen/Qwen2.5-1.5B-Instruct',
+    # 7B and up
+    'Qwen/Qwen1.5-7B',
+    'Qwen/Qwen2-7B-Instruct',
+    'Qwen/Qwen2.5-7B-Instruct',
+    'mistralai/Mistral-7B-Instruct-v0.3',
+    'meta-llama/Llama-3.1-8B-Instruct',
+    'teknium/OpenHermes-2.5-Mistral-7B',
+    'openchat/openchat-3.5-0106',
+    'Open-Orca/Mistral-7B-OpenOrca',
+    'HuggingFaceH4/zephyr-7b-beta',
+    'NeuralBeagle/NeuralBeagle-7B',
+]
+
+
 class ConfigSchema:
-    def __init__(self, model_name: str='', max_len: int = 0, lr: float = 0.0, batch_size: int = 0, epochs: int = 0, beta: float = 0.0):
+    # key in config.cfg -> (attribute, type)
+    FIELDS = {
+        "MODEL_NAME": ("model_name", str),
+        "MAX_LEN": ("max_len", int),
+        "LR": ("lr", float),
+        "BATCH_SIZE": ("batch_size", int),
+        "EPOCHS": ("epochs", int),
+        "BETA": ("beta", float),
+        "PARAM_DTYPE": ("param_dtype", str),
+        "DATA_LIMIT": ("data_limit", int),
+        "SEED": ("seed", int),
+    }
+
+    def __init__(self, model_name: str = '', max_len: int = 0, lr: float = 0.0, batch_size: int = 0,
+                 epochs: int = 0, beta: float = 0.0, param_dtype: str = 'float32', data_limit: int = 0, seed: int = 42):
         self.model_name = model_name
-        if self.model_name != '':
-            assert self.model_name in self.allowed_models()
         self.max_len = max_len
         self.lr = lr
         self.batch_size = batch_size
         self.epochs = epochs
         self.beta = beta
+        self.param_dtype = param_dtype
+        self.data_limit = data_limit  # 0 = use every row
+        self.seed = seed
+        if self.model_name:
+            self._validate()
+
+    def _validate(self):
+        if self.model_name not in ALLOWED_MODELS:
+            raise ValueError(f"MODEL_NAME {self.model_name!r} is not in ALLOWED_MODELS")
+        if self.param_dtype not in ('float32', 'bfloat16'):
+            raise ValueError("PARAM_DTYPE must be float32 or bfloat16")
 
     def __str__(self):
         return json.dumps(self.to_dict())
-    
+
     def to_dict(self):
-        return {
-            "model_name": self.model_name,
-            "max_len": self.max_len,
-            "lr": self.lr,
-            "batch_size": self.batch_size,
-            "epochs": self.epochs,
-            "beta": self.beta
-        }
-    
-    def from_dict(self, dict):
-        self.model_name = str(dict.get("MODEL_NAME", self.model_name))
-        assert self.model_name in self.allowed_models()
-        self.max_len = int(dict.get("MAX_LEN", self.max_len))
-        self.lr = float(dict.get("LR", self.lr))
-        self.batch_size = int(dict.get("BATCH_SIZE", self.batch_size))
-        self.epochs = int(dict.get("EPOCHS", self.epochs))
-        self.beta = float(dict.get("BETA", self.beta))
-    
-    def from_file(self, config_path:str):
-        with open(config_path, "r") as cfg:
-            config = {}
+        return {attr: getattr(self, attr) for attr, _ in self.FIELDS.values()}
+
+    def from_dict(self, config: dict):
+        unknown = set(config) - set(self.FIELDS)
+        if unknown:
+            raise ValueError(f"Unknown config keys: {sorted(unknown)}")
+        for key, value in config.items():
+            attr, cast = self.FIELDS[key]
+            setattr(self, attr, cast(value))
+        self._validate()
+
+    def from_file(self, config_path: str):
+        config = {}
+        with open(config_path, "r", encoding="utf-8") as cfg:
             for line in cfg:
-                if line.strip() and not line.startswith("#"):
-                    key, value = line.strip().split("=")
+                line = line.split("#", 1)[0].strip()
+                if line:
+                    key, value = line.split("=", 1)
                     config[key.strip()] = value.strip()
         self.from_dict(config)
-
-    def allowed_models(self):
-        # https://huggingface.co/collections/ehristoforu/the-best-small-llm-instruct-models-669e89c6263d01888798cb7a
-        SMOL_MODELS = [
-            'microsoft/phi-2',
-            'Qwen/Qwen2-1.5B',
-            "TinyLlama/TinyLlama-1.1B-Chat-v1.0",
-            "Qwen/Qwen2.5-0.5B-Instruct",
-            "Qwen/Qwen2.5-1.5B-Instruct"
-        ]
-        BIGG_MODELS = [
-            'Qwen/Qwen1.5-7B', # it just a hater for no reason
-            'mistralai/Mistral-7B-Instruct-v0.3',
-            # 'mistralai/Mistral-7B-v0.1',
-            'teknium/OpenHermes-2.5-Mistral-7B',
-            'openchat/openchat-3.5-0106',
-            'Open-Orca/Mistral-7B-OpenOrca', # some issue
-            'HuggingFaceH4/zephyr-7b-beta',
-            'NeuralBeagle/NeuralBeagle-7B',
-            'Qwen/Qwen1.5-7B', # it just a hater for no reason
-            'Qwen/Qwen2-7B-Instruct',
-            'Qwen/Qwen2.5-7B-Instruct',
-        ]
-        return SMOL_MODELS + BIGG_MODELS

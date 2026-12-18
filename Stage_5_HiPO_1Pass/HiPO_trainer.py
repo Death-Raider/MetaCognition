@@ -1,141 +1,132 @@
-# ========== imports ==============
+import json
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
 import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
-import json
-from logger import logger
 
-from Stage_5_HiPO_1Pass.HiPO import HierarchicalPreferenceOptimization
-import Benchmarking.benchmark as bench
 from ConfigSchema import ConfigSchema
+from logger import logger
+from semi_automated_dataset_creation.latex_repair import repair_latex
+from Stage_5_HiPO_1Pass.HiPO import COMPONENTS, HierarchicalPreferenceOptimization
 
-PATH_CONFIG='config.cfg'
-PATH_DATASET = 'semi_automated_dataset_creation/processed_decomposed_dataset.jsonl'
-PATH_PROMPT_INSTRUCTION = 'Stage_5_HiPO_1Pass/instructions/instruction_few_shot.txt'
-PATH_MODEL_SAVING = 'Stage_5_HiPO_1Pass/models_saved'
+ROOT = Path(__file__).resolve().parents[1]
+PATH_CONFIG = ROOT / 'config.cfg'
+PATH_DATASET = ROOT / 'semi_automated_dataset_creation/processed_decomposed_dataset.jsonl'
+PATH_PROMPT_INSTRUCTION = ROOT / 'Stage_5_HiPO_1Pass/instructions/instruction_few_shot.txt'
+PATH_CHECKPOINTS = ROOT / 'checkpoints'
 
-def create_eval_metric():
-    return {
-    "weights": [],
-    "epoch": [],
-    "bench_resullts": [],
-    "loss_history": [],
-    "component_history": []
-}
+METHODS = ('sequential', 'individual', 'sft')
 
-def ref_model_eval(eval_metrics, DPO, prompt_instruction=None):
-    bench_results = bench.bench(model=DPO.ref_model, tokenizer=DPO.tokenizer, prompt_instruction=prompt_instruction)
-    bench_results = bench_results.to_dict()
 
-    eval_metrics["weights"].append([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])  # no weights for reference model
-    eval_metrics["epoch"].append(0)
-    eval_metrics["bench_resullts"].append(bench_results)
-    eval_metrics["loss_history"].append([])  # no loss history for reference model
-    eval_metrics["component_history"].append([])  # no component history for reference model
-    return eval_metrics
+@dataclass
+class Stage:
+    """One training run: segment weights, learning rate and epochs. SFT ignores the weights."""
+    name: str
+    rq: float = 0.0
+    mt: float = 0.0
+    ra: float = 0.0
+    full: float = 0.0
+    lr: float = 1e-6
+    epochs: int = 5
 
-def training(
-    weights: torch.Tensor, 
-    eval_metrics: dict,
-    DPO: HierarchicalPreferenceOptimization, 
-    loader: DataLoader, 
-    gen_prompt_ids: dict, 
-    config_schema: ConfigSchema, 
-    prompt_instruction: str|None = None,
-    reset_model: bool = True,
-    method: str = 'sequential',
-    save:bool = False,
-    callbacks: dict[str,any] = None,
-):
-    assert method in ['sequential', 'individual', 'sft'] , "method must be either 'sequential' or 'individual'"
-    if reset_model:
-        DPO.set_models(config_schema.model_name)  # reset to reference model before training
-    loss = torch.tensor(0.0).to(DPO.device)
-    
-    for w in weights:
-        print(f"Training with weights: {w}")
-        logger.info(f"Training with weights: {w}")
-        DPO.lr = w[-2].item()
-        loss_history_epoch = []
-        loss_component_history = []
-        scaler = torch.amp.GradScaler(DPO.device)
-        for epoch in range(int(w[-1].item())):
-            total_loss = 0
-            total_loss_components = torch.tensor([0, 0, 0, 0], dtype=torch.bfloat16).to(DPO.device)
-            data_loader = tqdm(loader, desc=f"Epoch {epoch + 1} Loss: {loss.item():.2f}")
-            for batch in data_loader:
-                DPO.policy_optimizer.zero_grad(set_to_none=True)
-                if method == 'sft':
-                    loss = DPO.sft_loss(batch, Prompt_Instruction = gen_prompt_ids)
-                    loss_components = (0,0,0,0)
-                else:
-                    loss, loss_components = DPO.hipo_loss(batch, Prompt_Instruction = gen_prompt_ids,beta = config_schema.beta, weights=w[:-2])
-                loss_M, loss_T, loss_A, loss_MTAS = loss_components
-                loss_vec = torch.stack([
-                    loss_M.detach().mean(),
-                    loss_T.detach().mean(),
-                    loss_A.detach().mean(),
-                    loss_MTAS.detach().mean()
-                ]).to(DPO.device)
-                total_loss_components += loss_vec
-                loss.backward()
-                DPO.policy_optimizer.step()
-                total_loss += loss.item()
-                data_loader.set_description(f"Epoch {epoch + 1} Loss: {loss.item():.4f}")
-                if 'batch' in callbacks.keys():
-                    callbacks['batch'](DPO.policy_model, DPO.tokenizer, loss.item(), loss_vec.cpu().numpy())
-            loss_history_epoch.append(total_loss / len(loader))
-            loss_component_history.append(
-                (total_loss_components / len(loader)).to(torch.float32).cpu().numpy().tolist()
-            )
-            if 'epoch' in callbacks.keys():
-                callbacks['epoch'](DPO.policy_model, DPO.tokenizer, loss_history_epoch[-1], loss_component_history[-1])
-                
-            logger.info(f"Loss Components [Ra, Mt, Rq, Y] : {loss_component_history[-1]}")
-            logger.info(f"Epoch {epoch + 1} Loss: {total_loss / len(loader):.4f}")
-            name = f"model_w{tuple(map(lambda x: round(x,1), w[:-2].cpu().numpy().tolist()))}"
-            if save:
-                logger.info(f"Saving Model: {PATH_MODEL_SAVING}/{name}")
-                DPO.policy_model.save_pretrained(f"{PATH_MODEL_SAVING}/{name}", from_pt=True)
+    @property
+    def weights(self):
+        return [self.rq, self.mt, self.ra, self.full]
 
-        if 'set' in callbacks.keys():
-            callbacks['set'](DPO.policy_model, DPO.tokenizer)
-        if method == 'individual':
-            DPO.set_models(config_schema.model_name)  # reset to reference model before next weight config
 
-    return None
+def load_dataset_rows(path=PATH_DATASET, limit=0):
+    with open(path, 'r', encoding='utf-8') as f:
+        rows = [json.loads(line) for line in f]
+    rows = rows[:limit] if limit else rows
+    segments = [f'{c}_{side}' for c in COMPONENTS for side in 'ab']
+    return [row | {key: repair_latex(row[key]) for key in segments} for row in rows]
+
 
 def init():
-    # ========== Config Loading ==============
-    config_schema = ConfigSchema()
-    config_schema.from_file(PATH_CONFIG)
-    DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+    """Load config, tokenizer, reference model and data. Returns (config, hipo, loader)."""
+    config = ConfigSchema()
+    config.from_file(PATH_CONFIG)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    logger.info(f"Config loaded: {config} | device: {device}")
+    torch.manual_seed(config.seed)
 
-    print("Config loaded:", config_schema)
-    logger.info(f"Config loaded:{config_schema}")
-    print("Device set as:", DEVICE)
-    logger.info(f"Device set as:{DEVICE}")
-        
-
-    with open(PATH_DATASET, 'r') as f:
-        preference = [json.loads(line) for line in f]
-
-    prompt_instruction = open(PATH_PROMPT_INSTRUCTION, 'r').read().strip()
-
-    # ====== Initialize DPO and DataLoader ======
-    limit = 1000
-    dataset = preference[:limit]
-    for entry in dataset:
-        entry["new_output_a"] = entry['Ra_a'] + "\n" + entry['Mt_a'] + "\n" + entry["Rq_a"]
-        entry["new_output_b"] = entry['Ra_b'] + "\n" + entry['Mt_b'] + "\n" + entry["Rq_b"]
-
-    DPO = HierarchicalPreferenceOptimization(config_schema.beta, DEVICE, config_schema.lr, config_schema.max_len)
-    DPO.set_models(config_schema.model_name)
-    gen_prompt_ids = DPO.tokenizer(
-        prompt_instruction,
-        return_tensors='pt',
-        add_special_tokens=False
+    hipo = HierarchicalPreferenceOptimization(
+        BETA=config.beta,
+        PROMPT_TEMPLATE=PATH_PROMPT_INSTRUCTION.read_text(encoding='utf-8').strip(),
+        DEVICE=device,
+        MAX_LEN=config.max_len,
+        PARAM_DTYPE=getattr(torch, config.param_dtype),
     )
-    gen_prompt_ids = {k: v.to(DEVICE) for k, v in gen_prompt_ids.items()}
-    loader = DataLoader(dataset, batch_size=config_schema.batch_size, shuffle=True, collate_fn=DPO.collate_fn)
-    return config_schema, DEVICE,prompt_instruction, DPO, gen_prompt_ids, loader
+    hipo.load_reference(config.model_name)
+
+    rows = load_dataset_rows(limit=config.data_limit)
+    pairs = [pair for pair in (hipo.encode_pair(row) for row in tqdm(rows, desc="Tokenizing")) if pair]
+    logger.info(f"{len(pairs)} training pairs ({len(rows) - len(pairs)} dropped: longer than {config.max_len} tokens)")
+
+    loader = DataLoader(pairs, batch_size=config.batch_size, shuffle=True, collate_fn=hipo.collate_fn,
+                        generator=torch.Generator().manual_seed(config.seed))
+    return config, hipo, loader
+
+
+def training(stages: list[Stage], hipo: HierarchicalPreferenceOptimization, loader: DataLoader,
+             method: str = 'sequential', save: bool = True, callbacks: dict | None = None):
+    """Train through the stages and return one history record per epoch.
+
+    sequential: each stage continues from the previous one.
+    individual / sft: each stage starts again from the base model.
+    callbacks: 'batch'(model, tokenizer, loss, components), 'epoch'(same), 'set'(model, tokenizer).
+    """
+    if method not in METHODS:
+        raise ValueError(f"method must be one of {METHODS}")
+    callbacks = callbacks or {}
+    out_dir = PATH_CHECKPOINTS / method
+    history = []
+
+    for index, stage in enumerate(stages):
+        logger.info(f"Stage {index + 1}/{len(stages)} ({method}): {stage}")
+        if index == 0 or method != 'sequential':
+            hipo.reset_policy(stage.lr)
+        hipo.set_lr(stage.lr)
+
+        for epoch in range(stage.epochs):
+            total_loss, total_components = 0.0, torch.zeros(4, device=hipo.device)
+            progress = tqdm(loader, desc=f"{stage.name} epoch {epoch + 1}/{stage.epochs}")
+            for batch in progress:
+                hipo.policy_optimizer.zero_grad(set_to_none=True)
+                if method == 'sft':
+                    loss, components = hipo.sft_loss(batch), torch.zeros(4, device=hipo.device)
+                else:
+                    loss, components = hipo.hipo_loss(batch, stage.weights)
+                loss.backward()
+                hipo.policy_optimizer.step()
+
+                total_loss += loss.item()
+                total_components += components
+                progress.set_postfix(loss=f"{loss.item():.4f}")
+                if 'batch' in callbacks:
+                    callbacks['batch'](hipo.policy_model, hipo.tokenizer, loss.item(), components.tolist())
+
+            record = {
+                "stage": index, **asdict(stage), "epoch": epoch + 1, "loss": total_loss / len(loader),
+                "component_losses": dict(zip((*COMPONENTS, "full"), (total_components / len(loader)).tolist())),
+            }
+            history.append(record)
+            logger.info(f"Epoch {epoch + 1} loss: {record['loss']:.4f} components: {record['component_losses']}")
+            if save:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / 'history.json').write_text(json.dumps(history, indent=2), encoding='utf-8')
+            if 'epoch' in callbacks:
+                callbacks['epoch'](hipo.policy_model, hipo.tokenizer, record['loss'], list(record['component_losses'].values()))
+
+        if save:
+            path = out_dir / f"{index}-{stage.name}"
+            logger.info(f"Saving {path}")
+            state = {k: v.to(torch.bfloat16) if v.is_floating_point() else v for k, v in hipo.policy_model.state_dict().items()}
+            hipo.policy_model.save_pretrained(path, state_dict=state)
+            hipo.tokenizer.save_pretrained(path)
+        if 'set' in callbacks:
+            callbacks['set'](hipo.policy_model, hipo.tokenizer)
+
+    return history

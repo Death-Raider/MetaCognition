@@ -1,4 +1,4 @@
-export HF_CACHE='/working/hf_cache'
-export HF_HOME='/working/hf_cache'
-export OPENAI_API_KEY='your_openai_api_key_here'
+# usage: export OPENAI_API_KEY=... first, then: source env_config.sh
+export HF_HOME="${HF_HOME:-/working/hf_cache}"
+[ -n "$OPENAI_API_KEY" ] || echo "OPENAI_API_KEY is not set: the judge and create_ds need it"
 pip install -r requirements.txt

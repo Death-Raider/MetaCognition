@@ -1,32 +1,26 @@
 from datasets import load_dataset
 
+from Benchmarking.Math500_bench import MATH500, extract_boxed
+
+
 class AIME24:
-    """
-    Loads AIME 2024 Benchmark
-    Source: math-ai/aime24 (split: 'test')
-    Schema usually: {'problem': str, 'solution': str, 'answer': str}
-    """
     name = "AIME-24"
+    default_prompt = MATH500.default_prompt
 
     def __init__(self, split: str = "test"):
         self.ds = load_dataset("math-ai/aime24", split=split)
 
     def __iter__(self):
         for ex in self.ds:
-            # unify schema to {question, answer}
-            yield {"question": ex.get("problem", ex.get("question")), 
-                   "answer": ex["solution"]}
+            # 'solution' holds only the answer, as \boxed{204}
+            yield {"question": ex["problem"], "answer": extract_boxed(ex["solution"])[-1]}
 
 
 class Gaokao2023En:
-    """
-    Loads Gaokao 2023 Math (English version)
-    Source: MARIO-Math-Reasoning/Gaokao2023-Math-En
-    Schema: {'question': str, 'answer': str}
-    """
     name = "Gaokao-2023-EN"
+    default_prompt = MATH500.default_prompt
 
-    def __init__(self, split: str = "test"):
+    def __init__(self, split: str = "train"):  # the dataset only has a train split
         self.ds = load_dataset("MARIO-Math-Reasoning/Gaokao2023-Math-En", split=split)
 
     def __iter__(self):
@@ -35,17 +29,12 @@ class Gaokao2023En:
 
 
 class MinervaMath:
-    """
-    Loads MinervaMath benchmark
-    Source: math-ai/minervamath
-    Schema: {'problem': str, 'answer': str, ...}
-    """
     name = "MinervaMath"
+    default_prompt = MATH500.default_prompt
 
     def __init__(self, split: str = "test"):
         self.ds = load_dataset("math-ai/minervamath", split=split)
 
     def __iter__(self):
         for ex in self.ds:
-            yield {"question": ex.get("problem", ex.get("question",'')), 
-                   "answer": ex["answer"]}
+            yield {"question": ex.get("problem", ex.get("question")), "answer": ex["answer"]}

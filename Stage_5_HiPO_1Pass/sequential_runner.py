@@ -1,16 +1,14 @@
-from Stage_5_HiPO_1Pass.HiPO_trainer import *
+"""Train one model through all stages in order: python -m Stage_5_HiPO_1Pass.sequential_runner"""
+from Stage_5_HiPO_1Pass.HiPO_trainer import Stage, init, training
 
-config_schema, DEVICE,prompt_instruction, DPO, gen_prompt_ids, loader = init()
+STAGES = [
+    Stage("Rq-bias",   rq=0.60, mt=0.15, ra=0.15, full=0.10, lr=1e-5),  # stronger query alignment
+    Stage("Mt-bias",   rq=0.20, mt=0.50, ra=0.20, full=0.10, lr=8e-6),  # more reasoning
+    Stage("Ra-bias",   rq=0.15, mt=0.20, ra=0.50, full=0.15, lr=5e-6),  # force correct final answers
+    Stage("full-bias", rq=0.10, mt=0.20, ra=0.20, full=0.50, lr=1e-6),  # overall coherence
+    Stage("balanced",  rq=0.35, mt=0.30, ra=0.15, full=0.25, lr=5e-6),  # note: weights sum to 1.05
+]
 
-print("Starting Sequential Study...")
-# w ∈ R^6 where w = [w_Rq, w_Mt, w_Ra, w_R, lr, epochs]
-weights = torch.tensor([
-    [0.60, 0.15, 0.15, 0.10, 1e-5, 5], # Rq-bias -> stronger query alignment
-    [0.20, 0.50, 0.20, 0.10, 8e-6, 5], # Mt-bias -> more reasoning
-    [0.15, 0.20, 0.50, 0.15, 5e-6, 5], # Ra-bias -> force correct final answers
-    [0.10, 0.20, 0.20, 0.50, 1e-6, 5], # Y/full-bias -> overall coherence
-    [0.35, 0.30, 0.15, 0.25, 5e-6, 5], # Balanced with slight Rq+Mt bias
-]).to(DEVICE)
-
-eval_metrics = create_eval_metric()
-training(weights, eval_metrics, DPO, loader, gen_prompt_ids, config_schema, prompt_instruction,True, 'sequential')
+if __name__ == "__main__":
+    _, hipo, loader = init()
+    training(STAGES, hipo, loader, method='sequential')

@@ -44,4 +44,5 @@ def test_rate_limits():
     print("Response:", response_text)
     print("Rate Info:", rate_info)
 
-test_rate_limits()
+if __name__ == "__main__":
+    test_rate_limits()

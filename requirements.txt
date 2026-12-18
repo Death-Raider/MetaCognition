@@ -1,11 +1,17 @@
-datasets
-transformers
 torch
+transformers>=4.56
+datasets
+huggingface_hub
 tqdm
 httpx
-huggingface_hub
-peft
-trl
+pandas
+sympy
 protobuf
 sentencepiece
+# Experimental/Arjun_implementation
+peft
+trl
+# Experimental/hyperband_optim.py
 ray[tune]
+# tests
+pytest

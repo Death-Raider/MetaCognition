@@ -1,103 +1,49 @@
-import torch
-import ray
+"""Search stage weights, learning rate and epochs: python -m Experimental.hyperband_optim
+
+Trials are scored on GSM8K *train* questions, so the test sets stay unseen until the final evaluation.
+"""
 from ray import tune
 from ray.tune.schedulers import HyperBandScheduler
-import Benchmarking.benchmark as bench
-from Stage_5_HiPO_1Pass.HiPO_trainer import *
 
-# ray.init(_temp_dir="/path/to/your/custom_temp_dir")
+from Benchmarking.benchmark import bench
+from Benchmarking.GSM8K_bench import GSM8K
+from Stage_5_HiPO_1Pass.HiPO_trainer import Stage, init, training
 
-# Initialize
-imp_columns = [
-    "Logical Flow",
-    "Structural Organization",
-    "Consistency",
-    # "Factual Correctness",
-    "Domain Knowledge Application",
-    "Reasoning Validity",
-    # "Final Answer Correctness",
-    "Strategy Usefulness",
-    "Progress Toward Solution",
-    "Partial Success Recognition",
-    "Error Robustness",
-    # "verbosity",
-    # "final_comment"
-]
+MAX_EPOCHS = 5
+VALIDATION_QUESTIONS = 100
 
-# Define objective function
+
 def train_with_config(config):
-    config_schema, DEVICE, prompt_instruction, DPO, gen_prompt_ids, loader = init()
-    # turn config into weights tensor (Rq, Mt, Ra, Y, lr, epochs)
-    sum_conf  = config["rq"] + config["mt"] + config["ra"] + config["y"]
-    
-    weights = torch.tensor([
-        [config["rq"]/sum_conf, config["mt"]/sum_conf, config["ra"]/sum_conf, config["y"]/sum_conf, config["lr"], config["epochs"]]
-    ]).to(DEVICE)
+    _, hipo, loader = init()
+    weights = {key: config[key] for key in ("rq", "mt", "ra", "full")}
+    total = sum(weights.values())
+    stage = Stage("trial", lr=config["lr"], epochs=MAX_EPOCHS, **{key: w / total for key, w in weights.items()})
+    validation = GSM8K("train")
 
-    eval_metrics = create_eval_metric()
+    def report(model, tokenizer, loss, components):
+        results = bench(model, tokenizer, prompt_instruction=hipo.prompt_template, datasets=[validation],
+                        limit=VALIDATION_QUESTIONS, use_judge=False)
+        tune.report({"accuracy": results["correct"].mean(), "loss": loss})
 
-    def trial_bench(model, tokenizer, total_loss, component_loss):
-        results = bench.bench(model=model, tokenizer=tokenizer, prompt_instruction=prompt_instruction, intrem_save_path=None, limit=30)
-        results['bench'] = results['bench'].fillna("Math500")
-        accuracies = results.groupby('bench')['Final Answer Correctness'].mean() / 10.0
-        gsm8k = accuracies.get("GSM8K", 0.0)
-        math500 = accuracies.get("Math500", 0.0)
-        gpt = results[imp_columns].values().mean()
+    training([stage], hipo, loader, method="individual", save=False, callbacks={"epoch": report})
 
-        tune.report(gsm8k=gsm8k, math500=math500, gpt=gpt, mean_score=(gsm8k + math500) / 2.0)
 
-    training(
-        weights,
-        eval_metrics,
-        DPO,
-        loader,
-        gen_prompt_ids,
-        config_schema,
-        prompt_instruction,
-        True,
-        "individual",
-        save=False,
-        callbacks={
-            'epoch': trial_bench
-        }
+if __name__ == "__main__":
+    search_space = {
+        "rq": tune.uniform(0.0, 1.0),
+        "mt": tune.uniform(0.0, 1.0),
+        "ra": tune.uniform(0.0, 1.0),
+        "full": tune.uniform(0.0, 1.0),
+        "lr": tune.loguniform(1e-6, 1e-5),
+    }
+    tuner = tune.Tuner(
+        tune.with_resources(train_with_config, resources={"cpu": 1, "gpu": 1}),
+        tune_config=tune.TuneConfig(
+            metric="accuracy", mode="max", num_samples=20,
+            scheduler=HyperBandScheduler(max_t=MAX_EPOCHS, reduction_factor=3),  # stops weak trials early
+        ),
+        param_space=search_space,
     )
-
-
-# Define search space
-search_space = {
-    "rq": tune.uniform(0.0, 1.0),
-    "mt": tune.uniform(0.0, 1.0),
-    "ra": tune.uniform(0.0, 1.0),
-    "y": tune.uniform(0.0, 1.0),
-    "lr": tune.loguniform(1e-6, 1e-5),
-    "epochs": tune.choice([1,2,3,4,5])
-}
-
-# Setup Hyperband scheduler
-scheduler = HyperBandScheduler(
-    metric="mean_score",
-    mode="max",
-    max_t=5,
-    reduction_factor=3
-)
-
-trainable_with_resources = tune.with_resources(
-    train_with_config,
-    resources={"cpu": 0, "gpu": 1} # Adjust as needed
-)
-# Launch search
-tuner = tune.Tuner(
-    trainable_with_resources,
-    tune_config=tune.TuneConfig(
-        scheduler=scheduler,
-        num_samples=20,  # try 20 configs
-    ),
-    param_space=search_space,
-)
-
-
-results = tuner.fit()
-
-best_result = results.get_best_result(metric="mean_score", mode="max")
-print("Best config:", best_result.config)
-print("Best metrics:", best_result.metrics)
+    best = tuner.fit().get_best_result()
+    print("Best config:", best.config)
+    print("Best metrics:", best.metrics)
