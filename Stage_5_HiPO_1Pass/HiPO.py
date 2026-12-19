@@ -1,5 +1,6 @@
 import torch
 import torch.nn.functional as F
+from tqdm import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 # Order of the segments in a response, of the stage weights, and of the returned loss components.
@@ -9,12 +10,19 @@ COMPONENTS = ("Rq", "Mt", "Ra")
 class HierarchicalPreferenceOptimization:
     """DPO on the full response plus DPO on each of its segments (Rq, Mt, Ra)."""
 
-    def __init__(self, BETA, PROMPT_TEMPLATE, DEVICE='cuda', MAX_LEN=2048, PARAM_DTYPE=torch.float32):
+    def __init__(self, BETA, PROMPT_TEMPLATE, DEVICE='cuda', MAX_LEN=2048, PARAM_DTYPE=torch.float32,
+                 STEP_IN_BACKWARD=False):
+        """STEP_IN_BACKWARD: update each weight as soon as its gradient is ready and free the gradient, instead
+        of keeping every gradient until the end of the backward pass. AdamW updates each weight on its own, so
+        the result is the same; it saves the memory of all the gradients (about 28 GiB for a 7B model in float32).
+        It rules out gradient clipping and gradient accumulation, which this code doesn't use."""
         self.beta = BETA
         self.prompt_template = PROMPT_TEMPLATE  # must contain {query}; same string as at evaluation
         self.device = DEVICE
         self.max_len = MAX_LEN
         self.param_dtype = PARAM_DTYPE
+        self.step_in_backward = STEP_IN_BACKWARD
+        self.ref_model = None
         # bfloat16 maths on GPU; float32 on CPU, where most CPUs only emulate bfloat16 and run it far slower
         self.compute_dtype = torch.bfloat16 if torch.device(DEVICE).type == 'cuda' else torch.float32
 
@@ -36,17 +44,61 @@ class HierarchicalPreferenceOptimization:
     def reset_policy(self, lr):
         """(Re)start the policy from the base model with a fresh optimizer."""
         self.policy_model = self.policy_optimizer = None  # free the old one before loading
+        self._optimizers = []
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         self.policy_model = AutoModelForCausalLM.from_pretrained(self.model_name, dtype=self.param_dtype).to(self.device)
         self.policy_model.config.use_cache = False
         self.policy_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         self.policy_model.train()
-        self.policy_optimizer = torch.optim.AdamW(self.policy_model.parameters(), lr=lr)
+        if self.step_in_backward:
+            # one AdamW per weight, stepped by a hook once that weight's gradient is complete
+            optimizers = {p: torch.optim.AdamW([p], lr=lr) for p in self.policy_model.parameters() if p.requires_grad}
+
+            def step(param):
+                optimizers[param].step()
+                optimizers[param].zero_grad(set_to_none=True)
+
+            for param in optimizers:
+                param.register_post_accumulate_grad_hook(step)
+            self._optimizers = list(optimizers.values())
+        else:
+            self.policy_optimizer = torch.optim.AdamW(self.policy_model.parameters(), lr=lr)
+            self._optimizers = [self.policy_optimizer]
 
     def set_lr(self, lr):
-        for group in self.policy_optimizer.param_groups:
-            group['lr'] = lr
+        for optimizer in self._optimizers:
+            for group in optimizer.param_groups:
+                group['lr'] = lr
+
+    @property
+    def lr(self):
+        return self._optimizers[0].param_groups[0]['lr']
+
+    def zero_grad(self):
+        if not self.step_in_backward:
+            self.policy_optimizer.zero_grad(set_to_none=True)
+
+    def optimizer_step(self):
+        """Call after loss.backward(). With STEP_IN_BACKWARD the weights were already updated during it."""
+        if not self.step_in_backward:
+            self.policy_optimizer.step()
+
+    @torch.no_grad()
+    def cache_reference(self, pairs, batch_size):
+        """Score every pair with the reference model once, store the scores in the pairs, then free the model.
+
+        The reference is frozen, so its log-probs never change: this gives the same losses as running it on
+        every batch, saves its memory (about 15 GiB for a 7B model) and about a fifth of the DPO compute."""
+        for start in tqdm(range(0, len(pairs), batch_size), desc="Reference log-probs"):
+            chunk = pairs[start:start + batch_size]
+            for side in ("chosen", "rejected"):
+                scores = self.compute_log_probs(self.ref_model, self._pad([pair[side] for pair in chunk]), grad=False)
+                for pair, column in zip(chunk, scores.T.tolist()):
+                    pair[side]['ref'] = column
+        self.ref_model = None
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     # ---------- data ----------
 
@@ -102,13 +154,16 @@ class HierarchicalPreferenceOptimization:
             return torch.tensor([seq[key] + [fill] * (longest - len(seq[key])) for seq in sequences], device=self.device)
 
         lengths = torch.tensor([[len(seq['input_ids'])] for seq in sequences], device=self.device)
-        return {
+        batch = {
             "input_ids": stack('input_ids', self.tokenizer.pad_token_id),
             # built from lengths, because the pad token can also be the EOS token
             "attention_mask": (torch.arange(longest, device=self.device) < lengths).long(),
             "response_mask": stack('response_mask', 0).bool(),
             "component": stack('component', 0),
         }
+        if all('ref' in seq for seq in sequences):  # cached reference log-probs, shape (4, batch)
+            batch["ref"] = torch.tensor([seq['ref'] for seq in sequences], dtype=torch.float32, device=self.device).T
+        return batch
 
     # ---------- losses ----------
 
@@ -133,7 +188,8 @@ class HierarchicalPreferenceOptimization:
         """weights: [w_Rq, w_Mt, w_Ra, w_full]. Returns (loss, per-component losses of shape (4,))."""
         advantage = {}
         for side in ("chosen", "rejected"):
-            reference = self.compute_log_probs(self.ref_model, batch[side], grad=False)
+            reference = batch[side]["ref"] if "ref" in batch[side] else \
+                self.compute_log_probs(self.ref_model, batch[side], grad=False)
             advantage[side] = self.compute_log_probs(self.policy_model, batch[side], grad=grad) - reference
 
         component_losses = -F.logsigmoid(self.beta * (advantage["chosen"] - advantage["rejected"])).mean(dim=1)

@@ -62,6 +62,7 @@ def init():
         DEVICE=device,
         MAX_LEN=config.max_len,
         PARAM_DTYPE=getattr(torch, config.param_dtype),
+        STEP_IN_BACKWARD=bool(config.step_in_backward),
     )
     hipo.load_reference(config.model_name)
 
@@ -76,9 +77,12 @@ def init():
         logger.info(f"{len(pairs)} {desc.lower()} pairs ({len(rows) - len(pairs)} dropped: longer than {config.max_len} tokens)")
         return pairs
 
-    loader = DataLoader(encode(train_rows, "Training"), batch_size=config.batch_size, shuffle=True,
+    loader = DataLoader(train_pairs, batch_size=config.batch_size, shuffle=True,
                         collate_fn=hipo.collate_fn, generator=torch.Generator().manual_seed(config.seed))
+    train_pairs = encode(train_rows, "Training")
     held_pairs = encode(held_rows, "Held-out") if held_rows else []
+    if config.cache_reference:
+        hipo.cache_reference(train_pairs + held_pairs, config.batch_size)
     holdout = DataLoader(held_pairs, batch_size=config.batch_size, collate_fn=hipo.collate_fn) if held_pairs else None
     return config, hipo, loader, holdout
 
@@ -122,16 +126,18 @@ def training(stages: list[Stage], hipo: HierarchicalPreferenceOptimization, load
         hipo.set_lr(stage.lr)
 
         for epoch in range(stage.epochs):
+            if torch.cuda.is_available():
+                torch.cuda.reset_peak_memory_stats()
             total_loss, total_components = 0.0, torch.zeros(4, device=hipo.device)
             progress = tqdm(loader, desc=f"{stage.name} epoch {epoch + 1}/{stage.epochs}")
             for batch in progress:
-                hipo.policy_optimizer.zero_grad(set_to_none=True)
+                hipo.zero_grad()
                 if method == 'sft':
                     loss, components = hipo.sft_loss(batch), torch.zeros(4, device=hipo.device)
                 else:
                     loss, components = hipo.hipo_loss(batch, stage.weights)
                 loss.backward()
-                hipo.policy_optimizer.step()
+                hipo.optimizer_step()
 
                 total_loss += loss.item()
                 total_components += components
@@ -147,6 +153,8 @@ def training(stages: list[Stage], hipo: HierarchicalPreferenceOptimization, load
                 loss, components = holdout_loss(hipo, holdout, stage, method)
                 record["holdout_loss"] = loss
                 record["holdout_component_losses"] = dict(zip((*COMPONENTS, "full"), components))
+            if torch.cuda.is_available():
+                record["peak_gpu_gib"] = torch.cuda.max_memory_allocated() / 2**30
             history.append(record)
             logger.info(f"Epoch {epoch + 1} loss: {record['loss']:.4f} components: {record['component_losses']}"
                         + (f" | held-out loss: {record['holdout_loss']:.4f}" if holdout is not None else ""))

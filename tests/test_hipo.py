@@ -79,10 +79,10 @@ def test_loss_starts_at_log2_and_training_lowers_it(hipo, short):
     first, components = hipo.hipo_loss(batch, [0.25] * 4)
     assert components.tolist() == pytest.approx([0.6931] * 4, abs=0.05)
     for _ in range(5):
-        hipo.policy_optimizer.zero_grad()
+        hipo.zero_grad()
         loss, _ = hipo.hipo_loss(batch, [0.25] * 4)
         loss.backward()
-        hipo.policy_optimizer.step()
+        hipo.optimizer_step()
     assert hipo.hipo_loss(batch, [0.25] * 4)[0] < first
 
 
@@ -92,7 +92,7 @@ def test_training_uses_each_stage_lr_and_saves(hipo, short, tmp_path, monkeypatc
     loader = DataLoader(short, batch_size=2, collate_fn=hipo.collate_fn)
     stages = [Stage("first", rq=1.0, lr=1e-3, epochs=2), Stage("second", full=1.0, lr=2e-4, epochs=1)]
     seen = []
-    callbacks = {"batch": lambda *_: seen.append(hipo.policy_optimizer.param_groups[0]["lr"])}
+    callbacks = {"batch": lambda *_: seen.append(hipo.lr)}
 
     history = training(stages, hipo, loader, method=method, callbacks=callbacks)
 
@@ -119,3 +119,39 @@ def test_holdout_loss_is_recorded_and_does_not_train(hipo, short, tmp_path, monk
     # held-out evaluation after the last batch leaves the weights and the training mode as they were
     assert all(torch.equal(before[k], v) for k, v in hipo.policy_model.state_dict().items())
     assert hipo.policy_model.training
+
+
+def train_steps(hipo, batches, steps=3):
+    for _ in range(steps):
+        for batch in batches:
+            hipo.zero_grad()
+            loss, _ = hipo.hipo_loss(batch, [0.25] * 4)
+            loss.backward()
+            hipo.optimizer_step()
+    return {k: v.clone() for k, v in hipo.policy_model.state_dict().items()}
+
+
+def test_memory_savers_give_the_same_training(tiny_model, short):
+    """Cached reference log-probs and the in-backward optimizer step change memory use, not the maths."""
+    template = "Question: {query}"
+    results = {}
+    for cache, in_backward in ((False, False), (True, False), (False, True), (True, True)):
+        hipo = HierarchicalPreferenceOptimization(BETA=0.2, PROMPT_TEMPLATE=template, DEVICE="cpu",
+                                                  STEP_IN_BACKWARD=in_backward)
+        hipo.load_reference(tiny_model)
+        torch.manual_seed(0)
+        hipo.reset_policy(lr=1e-3)
+        pairs = [{side: dict(seq) for side, seq in pair.items()} for pair in short]
+        if cache:
+            hipo.cache_reference(pairs, batch_size=2)
+            assert hipo.ref_model is None
+        batches = [hipo.collate_fn(pairs[i:i + 2]) for i in range(0, len(pairs), 2)]
+        results[(cache, in_backward)] = train_steps(hipo, batches)
+        if in_backward:
+            assert all(p.grad is None for p in hipo.policy_model.parameters())  # freed as it went
+    base = results[(False, False)]
+    start = AutoModelForCausalLM.from_pretrained(tiny_model).state_dict()
+    assert any(not torch.allclose(base[k], start[k].float()) for k in start), "training should move the weights"
+    for key, state in results.items():
+        for name, value in state.items():
+            assert torch.allclose(value, base[name], rtol=1e-5, atol=1e-7), (key, name)

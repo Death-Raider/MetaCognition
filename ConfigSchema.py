@@ -36,10 +36,13 @@ class ConfigSchema:
         "DATA_LIMIT": ("data_limit", int),
         "SEED": ("seed", int),
         "HOLDOUT": ("holdout", int),
+        "CACHE_REFERENCE": ("cache_reference", int),
+        "STEP_IN_BACKWARD": ("step_in_backward", int),
     }
 
     def __init__(self, model_name: str = '', max_len: int = 0, lr: float = 0.0, batch_size: int = 0,
-                 epochs: int = 0, beta: float = 0.0, param_dtype: str = 'float32', data_limit: int = 0, seed: int = 42, holdout: int = 0):
+                 epochs: int = 0, beta: float = 0.0, param_dtype: str = 'float32', data_limit: int = 0, seed: int = 42, holdout: int = 0,
+                 cache_reference: int = 0, step_in_backward: int = 0):
         self.model_name = model_name
         self.max_len = max_len
         self.lr = lr
@@ -50,6 +53,8 @@ class ConfigSchema:
         self.data_limit = data_limit  # 0 = use every row
         self.seed = seed
         self.holdout = holdout  # pairs kept out of training
+        self.cache_reference = cache_reference  # 1: score pairs with the reference once, then free it
+        self.step_in_backward = step_in_backward  # 1: update each weight during backward, freeing its gradient
         if self.model_name:
             self._validate()
 

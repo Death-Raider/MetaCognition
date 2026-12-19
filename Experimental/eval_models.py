@@ -104,7 +104,7 @@ if __name__ == "__main__":
     parser.add_argument("--max-new-tokens", type=int, default=1024, help="generation length per answer")
     parser.add_argument("--zero-shot", action="store_true", help="use each benchmark's own prompt, not the few-shot one")
     parser.add_argument("--no-judge", action="store_true", help="skip the GPT ratings")
-    parser.add_argument("--delete-cache", action="store_true", help="delete each fine-tuned model from the cache after use")
+    parser.add_argument("--delete-cache", action="store_true", help="delete each Hub model from the cache after use (with --family: not the base model)")
     args = parser.parse_args()
     if not args.family and not args.models:
         parser.error("give --family and/or --models")
@@ -117,3 +117,5 @@ if __name__ == "__main__":
                 delete_from_cache(name)
     for name in args.models:
         evaluate_model(name, name, args)
+        if args.delete_cache and not Path(name).exists():  # a Hub model, not a local folder
+            delete_from_cache(name)
