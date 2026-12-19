@@ -228,8 +228,11 @@ def training(stages: list[Stage], hipo: HierarchicalPreferenceOptimization, load
         if save:
             path = out_dir / f"{index}-{stage.name}"
             logger.info(f"Saving {path}")
-            state = {k: v.to(torch.bfloat16) if v.is_floating_point() else v for k, v in hipo.policy_model.state_dict().items()}
+            # converted on the CPU: a bfloat16 copy on the GPU (13.6 GiB at 7B) stayed alive through the next stage
+            state = {k: v.to("cpu", torch.bfloat16) if v.is_floating_point() else v.cpu()
+                     for k, v in hipo.policy_model.state_dict().items()}
             hipo.policy_model.save_pretrained(path, state_dict=state)
+            del state
             hipo.tokenizer.save_pretrained(path)
         if 'set' in callbacks:
             callbacks['set'](hipo.policy_model, hipo.tokenizer)

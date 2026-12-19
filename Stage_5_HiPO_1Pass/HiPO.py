@@ -52,6 +52,7 @@ class HierarchicalPreferenceOptimization:
         """(Re)start the policy from the base model (or the checkpoint at `path`) with a fresh optimizer."""
         self.policy_model = self.policy_optimizer = None  # free the old one before loading
         self._optimizers = []
+        gc.collect()  # the in-backward hooks and their optimizers form a reference cycle with the old weights
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
         self.policy_model = AutoModelForCausalLM.from_pretrained(path or self.model_name, dtype=self.param_dtype).to(self.device)

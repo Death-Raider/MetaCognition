@@ -99,14 +99,19 @@ def ssh_target(pod):
 
 
 def ssh_args(host, port):
-    return ["-i", str(KEY), "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={KNOWN_HOSTS}",
-            "-o", "ConnectTimeout=20", "-o", "BatchMode=yes"]
+    # -n and no stdin: a detached watcher's ssh otherwise hung for hours waiting on an inherited input handle
+    return ["-n", "-i", str(KEY), "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={KNOWN_HOSTS}",
+            "-o", "ConnectTimeout=20", "-o", "BatchMode=yes", "-o", "ServerAliveInterval=30", "-o", "ServerAliveCountMax=4"]
+
+
+SSH_TIMEOUT = 300  # seconds for any one command or copy
 
 
 def ssh(pod, command, check=True):
     host, port = ssh_target(pod) or sys.exit("pod has no SSH address yet")
     result = subprocess.run(["ssh", *ssh_args(host, port), "-p", port, f"root@{host}", command],
-                            capture_output=True, text=True, encoding="utf-8", errors="replace")
+                            capture_output=True, text=True, encoding="utf-8", errors="replace",
+                            stdin=subprocess.DEVNULL, timeout=SSH_TIMEOUT)
     if check and result.returncode != 0:
         raise RuntimeError(result.stderr.strip()[-500:])
     return result.stdout
@@ -120,7 +125,8 @@ def sync(pod):
     tar = local / "pipeline.tar"
     with open(tar, "wb") as out:
         result = subprocess.run(["ssh", *ssh_args(host, port), "-p", port, f"root@{host}",
-                                 "tar -C /workspace -cf - pipeline"], stdout=out, stderr=subprocess.PIPE)
+                                 "tar -C /workspace -cf - pipeline"], stdout=out, stderr=subprocess.PIPE,
+                                stdin=subprocess.DEVNULL, timeout=SSH_TIMEOUT)
     if result.returncode != 0:
         raise RuntimeError(result.stderr.decode(errors="replace")[-300:])
     subprocess.run(["tar", "-xf", str(tar), "-C", str(local)], check=True)
