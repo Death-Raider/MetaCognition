@@ -9,5 +9,5 @@ STAGES = [
 ]
 
 if __name__ == "__main__":
-    _, hipo, loader, holdout = init()
-    training(STAGES, hipo, loader, holdout=holdout, method='individual')
+    config, hipo, loader, holdout = init()
+    training(STAGES, hipo, loader, holdout=holdout, method='individual', early_stop=config.early_stop)

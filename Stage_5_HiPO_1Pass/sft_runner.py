@@ -4,5 +4,5 @@ from Stage_5_HiPO_1Pass.HiPO_trainer import Stage, init, training
 STAGES = [Stage("SFT", lr=1e-5)]
 
 if __name__ == "__main__":
-    _, hipo, loader, holdout = init()
-    training(STAGES, hipo, loader, holdout=holdout, method='sft')
+    config, hipo, loader, holdout = init()
+    training(STAGES, hipo, loader, holdout=holdout, method='sft', early_stop=config.early_stop)

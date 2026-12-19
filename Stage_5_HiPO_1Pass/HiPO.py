@@ -90,6 +90,27 @@ class HierarchicalPreferenceOptimization:
             self.policy_optimizer.step()
 
     @torch.no_grad()
+    def snapshot(self):
+        """A CPU copy of the policy's weights and optimizer state, exact, to come back to with restore()."""
+        def to_cpu(value):
+            if torch.is_tensor(value):
+                return value.detach().to("cpu", copy=True)
+            if isinstance(value, dict):
+                return {k: to_cpu(v) for k, v in value.items()}
+            if isinstance(value, list):
+                return [to_cpu(v) for v in value]
+            return value
+        return {"model": to_cpu(self.policy_model.state_dict()),
+                "optimizers": [to_cpu(optimizer.state_dict()) for optimizer in self._optimizers]}
+
+    @torch.no_grad()
+    def restore(self, snapshot):
+        """Put back the weights and optimizer state of a snapshot() of this same policy."""
+        self.policy_model.load_state_dict(snapshot["model"])
+        for optimizer, state in zip(self._optimizers, snapshot["optimizers"]):
+            optimizer.load_state_dict(state)
+
+    @torch.no_grad()
     def cache_reference(self, pairs, batch_size):
         """Score every pair with the reference model once, store the scores in the pairs, then free the model.
 

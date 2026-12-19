@@ -110,13 +110,16 @@ def holdout_loss(hipo: HierarchicalPreferenceOptimization, holdout: DataLoader, 
 
 def training(stages: list[Stage], hipo: HierarchicalPreferenceOptimization, loader: DataLoader,
              method: str = 'sequential', save: bool = True, callbacks: dict | None = None,
-             holdout: DataLoader | None = None):
+             holdout: DataLoader | None = None, early_stop: int = 0):
     """Train through the stages and return one history record per epoch.
 
     sequential: each stage continues from the previous one.
     individual / sft: each stage starts again from the base model.
     callbacks: 'batch'(model, tokenizer, loss, components), 'epoch'(same), 'set'(model, tokenizer).
     holdout: if given, its loss is added to every epoch's record (see holdout_loss).
+    early_stop: with a holdout, end a stage once its held-out loss has not improved for this many epochs, and
+        keep (save, and continue the sequential run from) the epoch with the lowest held-out loss, weights and
+        optimizer state both. 0 = run every epoch and keep the last. The kept epoch is marked "kept" in history.
     HIPO_SKIP_STAGES (environment, comma-separated "<n>-<name>"): individual / sft stages already finished
     elsewhere, e.g. by a pod that was stopped. They are skipped and history.json keeps their records.
     """
@@ -138,6 +141,8 @@ def training(stages: list[Stage], hipo: HierarchicalPreferenceOptimization, load
         if index == 0 or method != 'sequential':
             hipo.reset_policy(stage.lr)
         hipo.set_lr(stage.lr)
+        best = None  # (held-out loss, epoch, snapshot or None if that epoch's weights are the current ones)
+        stage_start = len(history)
 
         for epoch in range(stage.epochs):
             if torch.cuda.is_available():
@@ -177,6 +182,23 @@ def training(stages: list[Stage], hipo: HierarchicalPreferenceOptimization, load
                 (out_dir / 'history.json').write_text(json.dumps(history, indent=2), encoding='utf-8')
             if 'epoch' in callbacks:
                 callbacks['epoch'](hipo.policy_model, hipo.tokenizer, record['loss'], list(record['component_losses'].values()))
+            if early_stop and holdout is not None:
+                if best is None or record["holdout_loss"] < best[0]:
+                    last_epoch = epoch + 1 == stage.epochs  # nothing comes after it, so no copy is needed
+                    best = (record["holdout_loss"], epoch + 1, None if last_epoch else hipo.snapshot())
+                elif epoch + 1 - best[1] >= early_stop:
+                    logger.info(f"Held-out loss has not improved since epoch {best[1]}: stopping {stage.name}")
+                    break
+
+        if best is not None:
+            if best[1] != history[-1]["epoch"]:
+                logger.info(f"Keeping epoch {best[1]} of {stage.name} (lowest held-out loss {best[0]:.4f})")
+                hipo.restore(best[2])
+            for record in history[stage_start:]:
+                record["kept"] = record["epoch"] == best[1]
+            best = None  # free the snapshot
+            if save:
+                (out_dir / 'history.json').write_text(json.dumps(history, indent=2), encoding='utf-8')
 
         if save:
             path = out_dir / f"{index}-{stage.name}"

@@ -40,11 +40,13 @@ class ConfigSchema:
         "CACHE_REFERENCE": ("cache_reference", int),
         "STEP_IN_BACKWARD": ("step_in_backward", int),
         "CHAT_TEMPLATE": ("chat_template", int),
+        "EARLY_STOP": ("early_stop", int),
     }
 
     def __init__(self, model_name: str = '', max_len: int = 0, lr: float = 0.0, batch_size: int = 0,
                  epochs: int = 0, beta: float = 0.0, param_dtype: str = 'float32', data_limit: int = 0, seed: int = 42, holdout: int = 0,
-                 cache_reference: int = 0, step_in_backward: int = 0, chat_template: int = 0):
+                 cache_reference: int = 0, step_in_backward: int = 0, chat_template: int = 0,
+                 early_stop: int = 0):
         self.model_name = model_name
         self.max_len = max_len
         self.lr = lr
@@ -58,6 +60,7 @@ class ConfigSchema:
         self.cache_reference = cache_reference  # 1: score pairs with the reference once, then free it
         self.step_in_backward = step_in_backward  # 1: update each weight during backward, freeing its gradient
         self.chat_template = chat_template  # 1: prompt in the model's chat template, in training and evaluation
+        self.early_stop = early_stop  # n: end a stage after n epochs without held-out improvement, keep the best
         if self.model_name:
             self._validate()
 

@@ -278,3 +278,37 @@ def test_olmo_log_probs_match_an_unpadded_forward_pass_and_training_works(olmo_h
         loss.backward()
         olmo_hipo.optimizer_step()
     assert olmo_hipo.hipo_loss(batch, [0.25] * 4)[0] < first
+
+
+@pytest.mark.parametrize("in_backward", [False, True])
+def test_early_stop_keeps_the_best_held_out_epoch(tiny_model, short, monkeypatch, in_backward):
+    """Held-out losses 0.5, 0.4, 0.6: stop after epoch 3 and continue from epoch 2, weights and optimizer state."""
+    hipo = HierarchicalPreferenceOptimization(BETA=0.2, PROMPT_TEMPLATE="Question: {query}", DEVICE="cpu",
+                                              STEP_IN_BACKWARD=in_backward)
+    hipo.load_reference(tiny_model)
+    loader = DataLoader(short, batch_size=2, collate_fn=hipo.collate_fn)
+    scripted = iter([0.5, 0.4, 0.6, 0.3, 0.2])  # stage 1: 3 epochs; stage 2: 2 epochs, both improving
+    monkeypatch.setattr(HiPO_trainer, "holdout_loss", lambda *a, **k: (next(scripted), [0.0] * 4))
+
+    after_epoch, at_stage_end = [], []
+
+    def state():
+        model = {k: v.clone() for k, v in hipo.policy_model.state_dict().items()}
+        optim = [{k: v.clone() for k, v in s.items() if torch.is_tensor(v)}
+                 for o in hipo._optimizers for s in o.state.values()]
+        return model, optim
+
+    stages = [Stage("one", full=1.0, lr=1e-3, epochs=5), Stage("two", full=1.0, lr=1e-3, epochs=2)]
+    history = training(stages, hipo, loader, method="sequential", save=False, holdout=object(), early_stop=1,
+                       callbacks={"epoch": lambda *_: after_epoch.append(state()),
+                                  "set": lambda *_: at_stage_end.append(state())})
+
+    assert [(r["name"], r["epoch"], r["kept"]) for r in history] == [
+        ("one", 1, False), ("one", 2, True), ("one", 3, False), ("two", 1, False), ("two", 2, True)]
+    (best_model, best_optim), (stage_end_model, stage_end_optim) = after_epoch[1], at_stage_end[0]
+    assert all(torch.equal(best_model[k], v) for k, v in stage_end_model.items())
+    assert len(best_optim) == len(stage_end_optim) > 0
+    assert all(torch.equal(a[k], b[k]) for a, b in zip(best_optim, stage_end_optim) for k in a)
+    assert any(not torch.equal(after_epoch[2][0][k], best_model[k]) for k in best_model)  # epoch 3 did differ
+    # the best epoch was the last one: nothing restored, the weights are the final ones
+    assert all(torch.equal(after_epoch[4][0][k], v) for k, v in at_stage_end[1][0].items())

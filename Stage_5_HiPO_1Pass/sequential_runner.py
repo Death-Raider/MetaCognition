@@ -10,5 +10,5 @@ STAGES = [
 ]
 
 if __name__ == "__main__":
-    _, hipo, loader, holdout = init()
-    training(STAGES, hipo, loader, holdout=holdout, method='sequential')
+    config, hipo, loader, holdout = init()
+    training(STAGES, hipo, loader, holdout=holdout, method='sequential', early_stop=config.early_stop)
