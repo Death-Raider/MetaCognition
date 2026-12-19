@@ -93,7 +93,7 @@ def ssh_args(host, port):
 def ssh(pod, command, check=True):
     host, port = ssh_target(pod) or sys.exit("pod has no SSH address yet")
     result = subprocess.run(["ssh", *ssh_args(host, port), "-p", port, f"root@{host}", command],
-                            capture_output=True, text=True)
+                            capture_output=True, text=True, encoding="utf-8", errors="replace")
     if check and result.returncode != 0:
         raise RuntimeError(result.stderr.strip()[-500:])
     return result.stdout
@@ -182,8 +182,11 @@ def cmd_setup(args):
             break
         except RuntimeError:
             time.sleep(15)
-    setup = "curl -fsSL https://raw.githubusercontent.com/Death-Raider/MetaCognition/main/scripts/runpod/pod_setup.sh"
-    print(ssh(pod, f"{setup} -o /workspace/pod_setup.sh && HF_PREFIX={HF_PREFIX} bash /workspace/pod_setup.sh "
+    # run the script from a fresh pull: raw.githubusercontent.com can serve a copy minutes old
+    repo = "/workspace/MetaCognition"
+    fetch = (f"if [ -d {repo} ]; then git -C {repo} pull -q; "
+             f"else git clone -q https://github.com/Death-Raider/MetaCognition.git {repo}; fi")
+    print(ssh(pod, f"{fetch} && HF_PREFIX={HF_PREFIX} bash {repo}/scripts/runpod/pod_setup.sh "
                    f"{PIPELINE_ARGS} --phase {args.phase}"))
     log(f"pipeline started (phase {args.phase})")
 
@@ -208,7 +211,12 @@ def cmd_watch(args):
     """Every 15 min: copy results here. When the pipeline is DONE or the pod has stopped: final copy, terminate."""
     s = state()
     while True:
-        pod = api("GET", f"/pods/{s['id']}")
+        try:
+            pod = api("GET", f"/pods/{s['id']}")
+        except (Exception, SystemExit) as error:  # API or network down for a moment: the pod stops at stopAt anyway
+            log(f"status check failed: {error}")
+            time.sleep(60)
+            continue
         spent = (time.time() - s["created"]) / 3600 * s["cost_per_hour"]
         if pod["status"] != "RUNNING":
             log(f"pod is {pod['status']} (about ${spent:.2f}); terminating")
