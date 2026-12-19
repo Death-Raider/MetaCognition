@@ -29,7 +29,7 @@ Run everything from the repository root with `python -m`.
 | 2a. Train each weight setting from the base model | `python -m Stage_5_HiPO_1Pass.ablation_runner` | `checkpoints/individual/<n>-<stage>/` |
 | 2b. Train one model through all stages | `python -m Stage_5_HiPO_1Pass.sequential_runner` | `checkpoints/sequential/<n>-<stage>/` |
 | 2c. SFT baseline | `python -m Stage_5_HiPO_1Pass.sft_runner` | `checkpoints/sft/0-SFT/` |
-| 3. Evaluate | `python -m Experimental.eval_models --models Qwen/Qwen2.5-7B-Instruct checkpoints/individual/*` | `final_results/<model>/` |
+| 3. Evaluate | `python -m Experimental.eval_models --chat-template --models allenai/Olmo-3-7B-Instruct-SFT checkpoints/individual/*` | `final_results/<model>/` |
 
 Each training run also writes its losses to `history.json`, including the loss on `HOLDOUT` pairs it never trains on:
 if the training loss keeps falling while the held-out loss rises, the model is memorising the training pairs.
@@ -52,6 +52,10 @@ rounding step of the weights and are lost.
 ## Method
 
 The prompt is `instructions/instruction_few_shot.txt` with the query filled in, in training and in evaluation.
+With `CHAT_TEMPLATE = 1` (set for the chat-tuned `allenai/Olmo-3-7B-Instruct-SFT`) it goes in as the user turn of the
+model's chat template and the response as the assistant turn, exactly as the model was fine-tuned; evaluate such
+models with `--chat-template`. Runs start from the SFT checkpoint, so AllenAI's own DPO model from the same
+checkpoint (`allenai/Olmo-3-7B-Instruct-DPO`) is a direct baseline.
 The response is written `Rq: ...`, `Mt: ...` and `Ra: ...` on separate lines, the format the few-shot prompt asks for. The loss is a weighted sum of four DPO losses: one on the
 log-probability of each segment and one on the full response.
 

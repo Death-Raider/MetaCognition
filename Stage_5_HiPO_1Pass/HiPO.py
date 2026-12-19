@@ -3,6 +3,8 @@ import torch.nn.functional as F
 from tqdm import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from Benchmarking.common import render_prompt
+
 # Order of the segments in a response, of the stage weights, and of the returned loss components.
 COMPONENTS = ("Rq", "Mt", "Ra")
 
@@ -11,17 +13,20 @@ class HierarchicalPreferenceOptimization:
     """DPO on the full response plus DPO on each of its segments (Rq, Mt, Ra)."""
 
     def __init__(self, BETA, PROMPT_TEMPLATE, DEVICE='cuda', MAX_LEN=2048, PARAM_DTYPE=torch.float32,
-                 STEP_IN_BACKWARD=False):
+                 STEP_IN_BACKWARD=False, CHAT_TEMPLATE=False):
         """STEP_IN_BACKWARD: update each weight as soon as its gradient is ready and free the gradient, instead
         of keeping every gradient until the end of the backward pass. AdamW updates each weight on its own, so
         the result is the same; it saves the memory of all the gradients (about 28 GiB for a 7B model in float32).
-        It rules out gradient clipping and gradient accumulation, which this code doesn't use."""
+        It rules out gradient clipping and gradient accumulation, which this code doesn't use.
+        CHAT_TEMPLATE: put the prompt in the model's chat template as the user turn, the response as the
+        assistant turn (for chat-tuned models; evaluation must then use chat=True too)."""
         self.beta = BETA
         self.prompt_template = PROMPT_TEMPLATE  # must contain {query}; same string as at evaluation
         self.device = DEVICE
         self.max_len = MAX_LEN
         self.param_dtype = PARAM_DTYPE
         self.step_in_backward = STEP_IN_BACKWARD
+        self.chat_template = CHAT_TEMPLATE
         self.ref_model = None
         # bfloat16 maths on GPU; float32 on CPU, where most CPUs only emulate bfloat16 and run it far slower
         self.compute_dtype = torch.bfloat16 if torch.device(DEVICE).type == 'cuda' else torch.float32
@@ -112,11 +117,13 @@ class HierarchicalPreferenceOptimization:
         1..3 = index into COMPONENTS + 1). Labels are identical in chosen and rejected, so they only
         enter the full-response term, where they cancel out in DPO.
         """
-        prompt_ids = self.tokenizer(self.prompt_template.format(query=query))['input_ids']
+        prompt = render_prompt(self.tokenizer, self.prompt_template.format(query=query), self.chat_template)
+        prompt_ids = self.tokenizer(prompt, add_special_tokens=not self.chat_template)['input_ids']
 
         text, bounds = "", []
         for label, segment in zip(COMPONENTS, segments):
-            text += f"\n{label}: "
+            # a plain prompt ends mid-line ("Question: ..."); a chat prompt ends with the assistant's header
+            text += f"{label}: " if self.chat_template and not text else f"\n{label}: "
             bounds.append((len(text), len(text) + len(segment)))
             text += segment
         encoded = self.tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)

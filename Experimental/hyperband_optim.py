@@ -22,7 +22,7 @@ def train_with_config(config):
 
     def report(model, tokenizer, loss, components):
         results = bench(model, tokenizer, prompt_instruction=hipo.prompt_template, datasets=[validation],
-                        limit=VALIDATION_QUESTIONS, use_judge=False)
+                        limit=VALIDATION_QUESTIONS, use_judge=False, chat=hipo.chat_template)
         tune.report({"accuracy": results["correct"].mean(), "loss": loss})
 
     training([stage], hipo, loader, method="individual", save=False, callbacks={"epoch": report})

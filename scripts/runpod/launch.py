@@ -6,7 +6,7 @@ python scripts/runpod/launch.py create --gpu "<id>" --budget 70   # pod in the v
 python scripts/runpod/launch.py setup --phase train       # install code on the pod, start the pipeline
 python scripts/runpod/launch.py watch                     # copy results every 15 min; terminate when done
 then evaluate on a cheap GPU, reading the models from the Hub:
-python scripts/runpod/launch.py create --gpu "NVIDIA RTX A5000" --rate 0.27 --budget 10 --no-volume --disk 80
+python scripts/runpod/launch.py create --gpu "NVIDIA A40" --rate 0.59 --budget 20 --no-volume --disk 80
 python scripts/runpod/launch.py setup --phase eval && python scripts/runpod/launch.py watch
 python scripts/runpod/launch.py status | terminate
 
@@ -32,7 +32,7 @@ KEY = Path.home() / ".ssh" / "runpod_hipo"
 KNOWN_HOSTS = Path.home() / ".ssh" / "runpod_known_hosts"
 LOCAL_RESULTS = HERE.parents[1] / "final_results" / "runpod"
 IMAGE = "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404"
-HF_PREFIX = "Death-Raider/HiPO-v2-Qwen2.5-7B"
+HF_PREFIX = "Death-Raider/HiPO-v2-Olmo3-7B"
 # public repos (a free account has only 100 GB private); local copies stay on the network volume too
 PIPELINE_ARGS = "--public --keep-local"  # + --phase from `setup`
 
@@ -140,7 +140,7 @@ def cmd_create(args):
     stop_at = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=hours)
     body = {
         "stopAt": stop_at.strftime("%Y-%m-%dT%H:%M:%SZ"),  # the pod stops itself when the budget runs out
-        "name": "hipo-qwen7b", "image": IMAGE, "cloud": "SECURE", "disk": args.disk, "ports": ["22/tcp"],
+        "name": "hipo-olmo3-7b", "image": IMAGE, "cloud": "SECURE", "disk": args.disk, "ports": ["22/tcp"],
         "gpu": {"id": args.gpu, "count": 1},
         # the network volume replaces the pod's own /workspace and outlives the pod; an eval pod
         # (--no-volume) reads the models from the Hub instead, so it can run where the volume's GPU is not

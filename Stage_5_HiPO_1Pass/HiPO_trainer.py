@@ -66,6 +66,7 @@ def init():
         MAX_LEN=config.max_len,
         PARAM_DTYPE=getattr(torch, config.param_dtype),
         STEP_IN_BACKWARD=bool(config.step_in_backward),
+        CHAT_TEMPLATE=bool(config.chat_template),
     )
     hipo.load_reference(config.model_name)
 

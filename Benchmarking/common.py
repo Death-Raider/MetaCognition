@@ -22,13 +22,24 @@ class AnswerIsFinal(StoppingCriteria):
         return torch.tensor([answer_is_final(text) for text in texts], dtype=torch.bool, device=input_ids.device)
 
 
-def generate_batch(model, tokenizer, prompts, max_new_tokens=1024, stop_at_answer=True):
+def render_prompt(tokenizer, text, chat=False):
+    """The prompt as the model sees it. chat: as the user turn of the model's chat template, ready for the
+    assistant's reply (the template's own special tokens included, so tokenize it with add_special_tokens=False).
+    Training and evaluation both use this, so they always agree."""
+    if not chat:
+        return text
+    return tokenizer.apply_chat_template([{"role": "user", "content": text}], tokenize=False, add_generation_prompt=True)
+
+
+def generate_batch(model, tokenizer, prompts, max_new_tokens=1024, stop_at_answer=True, chat=False):
     """Greedy completions, without the prompts.
 
     stop_at_answer: end a completion as soon as its scored answer is complete (see answer_is_final).
     Models otherwise run to max_new_tokens, repeating the answer, so this saves most of the time.
+    chat: the prompts were rendered with render_prompt(chat=True), so add no special tokens of our own.
     """
-    inputs = tokenizer(prompts, return_tensors="pt", padding=True, padding_side='left').to(model.device)
+    inputs = tokenizer(prompts, return_tensors="pt", padding=True, padding_side='left',
+                       add_special_tokens=not chat).to(model.device)
     stopping = StoppingCriteriaList([AnswerIsFinal(tokenizer, inputs['input_ids'].shape[1])]) if stop_at_answer else None
     with torch.no_grad():
         outputs = model.generate(
@@ -70,7 +81,7 @@ def answer_is_final(text: str) -> bool:
     return bool(answer and END_OF_ANSWER.search(answer.group(1)))
 
 
-def evaluate(model, tokenizer, dataset, score, prompt=None, limit=None, batch_size=20, max_new_tokens=1024):
+def evaluate(model, tokenizer, dataset, score, prompt=None, limit=None, batch_size=20, max_new_tokens=1024, chat=False):
     """Run a benchmark. `score(pred_text, gold)` returns a dict that includes 'correct'."""
     prompt = prompt or dataset.default_prompt
     examples = list(dataset)[:limit or None]
@@ -78,7 +89,8 @@ def evaluate(model, tokenizer, dataset, score, prompt=None, limit=None, batch_si
     with tqdm(total=len(examples), desc=dataset.name) as progress:
         for start in range(0, len(examples), batch_size):
             batch = examples[start:start + batch_size]
-            texts = generate_batch(model, tokenizer, [prompt.format(query=ex["question"]) for ex in batch], max_new_tokens)
+            prompts = [render_prompt(tokenizer, prompt.format(query=ex["question"]), chat) for ex in batch]
+            texts = generate_batch(model, tokenizer, prompts, max_new_tokens, chat=chat)
             for ex, text in zip(batch, texts):
                 results.append({
                     "bench": dataset.name,

@@ -74,7 +74,13 @@ def evaluate_model(model_name, tokenizer_name, args):
         logger.info(f"Skipping {model_name}: {save_dir / 'results.json'} exists")
         return
     logger.info(f"Evaluating {model_name}")
-    tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
+    except (OSError, ValueError):  # some repos ship weights only (e.g. allenai/Olmo-3-7B-Instruct-DPO)
+        if not args.tokenizer:
+            raise
+        logger.info(f"{tokenizer_name} has no tokenizer; using {args.tokenizer}'s")
+        tokenizer = AutoTokenizer.from_pretrained(args.tokenizer)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -86,7 +92,7 @@ def evaluate_model(model_name, tokenizer_name, args):
     prompt = None if args.zero_shot else PATH_PROMPT_INSTRUCTION.read_text(encoding='utf-8').strip()
     results = bench(model, tokenizer, prompt_instruction=prompt, save_dir=save_dir, limit=args.limit,
                     batch_size=args.batch_size, use_judge=not args.no_judge,
-                    max_new_tokens=args.max_new_tokens)
+                    max_new_tokens=args.max_new_tokens, chat=args.chat_template)
     (save_dir / 'results.json').write_text(json.dumps(results.to_dict()), encoding='utf-8')
 
     del model
@@ -103,6 +109,9 @@ if __name__ == "__main__":
     parser.add_argument("--batch-size", type=int, default=20)
     parser.add_argument("--max-new-tokens", type=int, default=1024, help="generation length per answer")
     parser.add_argument("--zero-shot", action="store_true", help="use each benchmark's own prompt, not the few-shot one")
+    parser.add_argument("--chat-template", action="store_true",
+                        help="prompt as the user turn of each model's chat template (models trained with CHAT_TEMPLATE = 1)")
+    parser.add_argument("--tokenizer", help="for --models repos that ship no tokenizer of their own")
     parser.add_argument("--no-judge", action="store_true", help="skip the GPT ratings")
     parser.add_argument("--delete-cache", action="store_true", help="delete each Hub model from the cache after use (with --family: not the base model)")
     args = parser.parse_args()

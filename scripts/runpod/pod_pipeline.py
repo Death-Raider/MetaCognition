@@ -1,6 +1,6 @@
 """Run the whole experiment on one GPU pod: train, upload, evaluate. Resumable.
 
-python -u scripts/runpod/pod_pipeline.py --hf-prefix Death-Raider/HiPO-v2-Qwen2.5-7B
+python -u scripts/runpod/pod_pipeline.py --hf-prefix Death-Raider/HiPO-v2-Olmo3-7B
 
 1. Trains the runners in RUNNERS order (each saves checkpoints/<method>/<n>-<stage>/).
 2. A background thread uploads every finished checkpoint to the Hugging Face Hub as it appears (CPU and
@@ -23,6 +23,11 @@ from pathlib import Path
 from huggingface_hub import HfApi
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from ConfigSchema import ConfigSchema  # noqa: E402
+
+CONFIG = ConfigSchema()
+CONFIG.from_file(ROOT / "config.cfg")  # the model and prompt format training uses; evaluation follows them
 CHECKPOINTS = ROOT / "checkpoints"
 WORK = Path(os.environ.get("PIPELINE_DIR", "/workspace/pipeline"))
 # cheapest and most important first: if the budget runs out, the core comparison is done
@@ -37,7 +42,9 @@ def update_status(**fields):
         path = WORK / "status.json"
         status = json.loads(path.read_text()) if path.exists() else {}
         status.update(fields, updated=time.strftime("%Y-%m-%d %H:%M:%S"))
-        path.write_text(json.dumps(status, indent=2))
+        tmp = path.with_suffix(".tmp")  # then rename: a reader (the watcher's tar) never sees a half-written file
+        tmp.write_text(json.dumps(status, indent=2))
+        os.replace(tmp, path)
 
 
 def log(msg):
@@ -111,11 +118,15 @@ def run(cmd, logfile, env=None):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--hf-prefix", required=True, help="e.g. Death-Raider/HiPO-v2-Qwen2.5-7B")
+    parser.add_argument("--hf-prefix", required=True, help="e.g. Death-Raider/HiPO-v2-Olmo3-7B")
     parser.add_argument("--public", action="store_true", help="make the model repos public (default private)")
-    parser.add_argument("--base-model", default="Qwen/Qwen2.5-7B-Instruct")
+    parser.add_argument("--base-model", default=CONFIG.model_name, help="the model training starts from")
+    parser.add_argument("--baselines", nargs="*", default=["allenai/Olmo-3-7B-Instruct-DPO"],
+                        help="other models to evaluate alongside, e.g. the base model's own DPO release")
     parser.add_argument("--eval-limit", type=int, default=100, help="questions per benchmark")
-    parser.add_argument("--eval-batch-size", type=int, default=50)
+    # OLMo-3 has no grouped KV heads: ~0.5 MB of cache per token, so 32 x ~1.4k tokens needs ~24 GB beside the
+    # 15 GB of weights. Use a 48 GB card (A40 / RTX A6000) for the eval pod.
+    parser.add_argument("--eval-batch-size", type=int, default=32)
     parser.add_argument("--keep-local", action="store_true", help="keep checkpoints on disk after uploading")
     parser.add_argument("--no-upload", action="store_true", help="keep checkpoints on disk only")
     parser.add_argument("--phase", choices=["all", "train", "eval"], default="all",
@@ -189,12 +200,13 @@ def hub_models(prefix):
 
 def evaluate(args, models):
     WORK.mkdir(parents=True, exist_ok=True)
-    models = [args.base_model] + models
-    log(f"evaluating {len(models)} models")
+    models = [args.base_model, *args.baselines] + models
+    log(f"evaluating {len(models)} models" + (" in the chat template" if CONFIG.chat_template else ""))
     update_status(phase="evaluating", models=len(models))
     code = run([sys.executable, "-u", "-m", "Experimental.eval_models", "--models", *models,
                 "--out", str(WORK / "final_results"), "--limit", str(args.eval_limit),
-                "--batch-size", str(args.eval_batch_size), "--no-judge", "--delete-cache"],
+                "--batch-size", str(args.eval_batch_size), "--no-judge", "--delete-cache",
+                "--tokenizer", args.base_model, *(["--chat-template"] if CONFIG.chat_template else [])],
                WORK / "eval.log")
     log(f"evaluation exit {code}")
     update_status(phase="done", eval_exit=code)

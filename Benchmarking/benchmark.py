@@ -27,13 +27,14 @@ def _write_jsonl(path: Path, rows):
 
 
 def bench(model, tokenizer, prompt_instruction: str = None, save_dir=None, limit=500, batch_size=20,
-          datasets=None, use_judge=True, max_new_tokens=1024) -> pd.DataFrame:
+          datasets=None, use_judge=True, max_new_tokens=1024, chat=False) -> pd.DataFrame:
     """Evaluate a model on every benchmark, then rate the answers with the judge.
 
     prompt_instruction: template with {query}; None uses each benchmark's zero-shot prompt.
                         Use the same one for all the models you compare.
     save_dir: raw answers are written here before the judge runs, so a judge failure loses nothing.
     datasets: benchmark instances; default is the test split of every benchmark.
+    chat: put the prompt in the model's chat template (as in training with CHAT_TEMPLATE = 1).
     """
     datasets = datasets or [benchmark() for benchmark in BENCHMARKS]
     was_training = model.training
@@ -43,7 +44,7 @@ def bench(model, tokenizer, prompt_instruction: str = None, save_dir=None, limit
         for dataset in datasets:
             results += evaluate(model, tokenizer, dataset, BENCHMARKS[type(dataset)],
                                 prompt=prompt_instruction, limit=limit, batch_size=batch_size,
-                                max_new_tokens=max_new_tokens)
+                                max_new_tokens=max_new_tokens, chat=chat)
     finally:
         model.train(was_training)
 

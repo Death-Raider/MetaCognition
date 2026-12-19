@@ -190,3 +190,91 @@ def test_init_splits_shuffled_rows_without_overlap(tiny_model, tmp_path, monkeyp
     first_rows = queries(hipo.encode_pair(row) for row in load_dataset_rows(limit=12))
     assert train != first_rows  # shuffled with SEED, not the file's first rows
     assert all("ref" in pair["chosen"] for pair in loader.dataset + holdout.dataset)  # CACHE_REFERENCE = 1
+
+
+# ---------- OLMo-3 in its chat template (CHAT_TEMPLATE = 1) ----------
+
+OLMO = "allenai/Olmo-3-7B-Instruct-SFT"
+
+
+@pytest.fixture(scope="module")
+def tiny_olmo(tmp_path_factory):
+    """A tiny random Olmo3 with the real tokenizer; a sliding window shorter than the sequences, so both
+    attention types are exercised as in the 7B model."""
+    from transformers import Olmo3Config, Olmo3ForCausalLM
+    path = str(tmp_path_factory.mktemp("olmo"))
+    tokenizer = AutoTokenizer.from_pretrained(OLMO)
+    torch.manual_seed(0)
+    config = Olmo3Config(vocab_size=len(tokenizer), hidden_size=32, intermediate_size=64, num_hidden_layers=4,
+                         num_attention_heads=4, num_key_value_heads=4, sliding_window=64,
+                         layer_types=["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+                         eos_token_id=tokenizer.eos_token_id, pad_token_id=tokenizer.pad_token_id)
+    Olmo3ForCausalLM(config).save_pretrained(path)
+    tokenizer.save_pretrained(path)
+    return path
+
+
+@pytest.fixture
+def olmo_hipo(tiny_olmo):
+    template = PATH_PROMPT_INSTRUCTION.read_text(encoding="utf-8").strip()
+    hipo = HierarchicalPreferenceOptimization(BETA=0.2, PROMPT_TEMPLATE=template, DEVICE="cpu", CHAT_TEMPLATE=True)
+    hipo.load_reference(tiny_olmo)
+    hipo.reset_policy(lr=1e-3)
+    return hipo
+
+
+def test_chat_encoding_is_exactly_the_models_own_chat_format(olmo_hipo, rows):
+    tok = olmo_hipo.tokenizer
+    for row in rows:
+        segments = [row[f"{c}_a"] for c in COMPONENTS]
+        seq = olmo_hipo.encode(row["query"], segments)
+        response = "\n".join(f"{c}: {s}" for c, s in zip(COMPONENTS, segments))
+        messages = [{"role": "user", "content": olmo_hipo.prompt_template.format(query=row["query"])},
+                    {"role": "assistant", "content": response}]
+        expected = tok.apply_chat_template(messages, tokenize=True)
+        expected = expected["input_ids"] if isinstance(expected, dict) else expected
+        assert seq["input_ids"] == list(expected)  # same tokens AllenAI fine-tuned on, ending in EOS
+        # the loss covers exactly the assistant's reply
+        reply = tok.decode([t for t, m in zip(seq["input_ids"], seq["response_mask"]) if m])
+        assert reply == response + tok.eos_token
+        for i, name in enumerate(COMPONENTS):
+            ids = [t for t, c in zip(seq["input_ids"], seq["component"]) if c == i + 1]
+            assert tok.decode(ids).strip() == row[f"{name}_a"].strip()
+
+
+def test_evaluation_prompt_matches_training_prompt(olmo_hipo, rows):
+    from Benchmarking.common import render_prompt
+    tok = olmo_hipo.tokenizer
+    seq = olmo_hipo.encode(rows[0]["query"], [rows[0][f"{c}_a"] for c in COMPONENTS])
+    prompt = render_prompt(tok, olmo_hipo.prompt_template.format(query=rows[0]["query"]), chat=True)
+    eval_ids = tok([prompt], padding=True, padding_side="left", add_special_tokens=False)["input_ids"][0]
+    assert eval_ids == [t for t, m in zip(seq["input_ids"], seq["response_mask"]) if not m]
+
+
+def test_olmo_log_probs_match_an_unpadded_forward_pass_and_training_works(olmo_hipo, rows):
+    pairs = [olmo_hipo.encode_pair(row) for row in rows[:3]]
+    assert len({len(p["chosen"]["input_ids"]) for p in pairs}) > 1  # padding is exercised
+    batch = olmo_hipo.collate_fn(pairs)
+    got = olmo_hipo.compute_log_probs(olmo_hipo.ref_model, batch["chosen"], grad=False)
+    for b, pair in enumerate(pairs):
+        seq = pair["chosen"]
+        ids = torch.tensor([seq["input_ids"]])
+        with torch.no_grad():
+            log_probs = olmo_hipo.ref_model(ids).logits[0].float().log_softmax(-1)
+        expected = [0.0] * 4
+        for t in range(1, ids.shape[1]):
+            value = log_probs[t - 1, ids[0, t]].item()
+            if seq["response_mask"][t]:
+                expected[3] += value
+            if seq["component"][t]:
+                expected[seq["component"][t] - 1] += value
+        assert got[:, b].tolist() == pytest.approx(expected, rel=2e-3)
+
+    olmo_hipo.policy_model.load_state_dict({k: v.float() for k, v in olmo_hipo.ref_model.state_dict().items()})
+    first, _ = olmo_hipo.hipo_loss(batch, [0.25] * 4)
+    for _ in range(3):
+        olmo_hipo.zero_grad()
+        loss, _ = olmo_hipo.hipo_loss(batch, [0.25] * 4)
+        loss.backward()
+        olmo_hipo.optimizer_step()
+    assert olmo_hipo.hipo_loss(batch, [0.25] * 4)[0] < first
