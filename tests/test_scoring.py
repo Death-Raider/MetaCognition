@@ -4,7 +4,7 @@ import pytest
 import torch
 from transformers import AutoTokenizer, Qwen2Config, Qwen2ForCausalLM
 
-from Benchmarking.common import answer_section, evaluate
+from Benchmarking.common import answer_is_final, answer_section, evaluate
 from Benchmarking.GSM8K_bench import score_number
 from Benchmarking.Math500_bench import extract_boxed, same_answer, score_math
 from semi_automated_dataset_creation.latex_repair import escape_latex, repair_latex
@@ -75,3 +75,22 @@ def test_evaluate_runs_with_a_partial_last_batch():
     results = evaluate(model, tokenizer, data, score_number, batch_size=2, max_new_tokens=4)
     assert [r["gold"] for r in results] == ["0", "1", "2", "3", "4"]
     assert all(r["bench"] == "data" and not r["pred_text"].startswith("Q:") for r in results)
+
+
+COMPLETIONS = [
+    "Rq: Find x.\nMt: Step 1: 2x = 6.\nRa: x = 3\n\nNow follow the same structure.\nRa: 7",
+    "Rq: Sum.\nMt: 9 * 2 = 18\nRa: $18  (Note: per day)\nAnswer: 18\nAnswer: 18",
+    "Rq: Q\nRa:\n  42\nQuestion: next one\nRa: 1",
+    "To solve this, 16 - 7 = 9 eggs. 9 * 2 = 18 dollars.\nThe answer is 18.\nThe answer is 18.",
+    "Rq: a\nMt: b\nRa: \\frac{1}{2} Rq: again\nMt: c",
+]
+
+
+@pytest.mark.parametrize("full", COMPLETIONS)
+def test_stopping_never_changes_the_scored_answer(full):
+    """Wherever generation would stop, the text so far gives the same answer as the full completion."""
+    stops = [end for end in range(len(full) + 1) if answer_is_final(full[:end])]
+    for end in stops:
+        assert answer_section(full[:end]) == answer_section(full)
+    if "Ra" in full or "Question:" in full or "Now follow" in full:
+        assert stops, "should stop before the end"

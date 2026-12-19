@@ -47,6 +47,9 @@ def test_components_cover_the_right_text(hipo, rows):
         seq = hipo.encode(row["query"], [row[f"{c}_a"] for c in COMPONENTS])
         assert seq["input_ids"][-1] == hipo.tokenizer.eos_token_id
         assert "{query}" not in hipo.tokenizer.decode(seq["input_ids"])
+        # the response carries the labels the prompt asks for, outside the segment spans
+        response = hipo.tokenizer.decode([t for t, m in zip(seq["input_ids"], seq["response_mask"]) if m])
+        assert response.startswith("\nRq: ") and "\nMt: " in response and "\nRa: " in response
         for i, name in enumerate(COMPONENTS):
             ids = [t for t, c in zip(seq["input_ids"], seq["component"]) if c == i + 1]
             assert hipo.tokenizer.decode(ids).strip() == row[f"{name}_a"].strip()
@@ -58,7 +61,7 @@ def test_log_probs_match_an_unpadded_forward_pass(hipo, rows):
     for b, row in enumerate(rows[:3]):
         seq = hipo.encode(row["query"], [row[f"{c}_a"] for c in COMPONENTS])
         ids = torch.tensor([seq["input_ids"]])
-        with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+        with torch.no_grad():  # on CPU, compute_log_probs runs in float32
             log_probs = hipo.ref_model(ids).logits[0].float().log_softmax(-1)
         expected = [0.0] * 4
         for t in range(1, ids.shape[1]):
@@ -98,3 +101,21 @@ def test_training_uses_each_stage_lr_and_saves(hipo, short, tmp_path, monkeypatc
     saved = AutoModelForCausalLM.from_pretrained(tmp_path / method / "1-second", dtype=torch.bfloat16)
     for a, b in zip(saved.parameters(), hipo.policy_model.parameters()):
         assert torch.equal(a, b.to(torch.bfloat16))
+
+
+def test_holdout_loss_is_recorded_and_does_not_train(hipo, short, tmp_path, monkeypatch):
+    monkeypatch.setattr(HiPO_trainer, "PATH_CHECKPOINTS", tmp_path)
+    loader = DataLoader(short[:2], batch_size=2, collate_fn=hipo.collate_fn)
+    holdout = DataLoader(short[2:], batch_size=2, collate_fn=hipo.collate_fn)
+    before = {}
+
+    def snapshot(model, *_):
+        before.update({k: v.clone() for k, v in model.state_dict().items()})
+
+    history = training([Stage("only", full=1.0, lr=1e-3, epochs=1)], hipo, loader, method="individual",
+                       save=False, holdout=holdout, callbacks={"batch": snapshot})
+    record = history[0]
+    assert record["holdout_loss"] > 0 and set(record["holdout_component_losses"]) == {*COMPONENTS, "full"}
+    # held-out evaluation after the last batch leaves the weights and the training mode as they were
+    assert all(torch.equal(before[k], v) for k, v in hipo.policy_model.state_dict().items())
+    assert hipo.policy_model.training

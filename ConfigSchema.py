@@ -7,6 +7,7 @@ ALLOWED_MODELS = [
     'Qwen/Qwen2-1.5B',
     'TinyLlama/TinyLlama-1.1B-Chat-v1.0',
     'Qwen/Qwen2.5-0.5B-Instruct',
+    'Qwen/Qwen3-0.6B',
     'Qwen/Qwen2.5-1.5B-Instruct',
     # 7B and up
     'Qwen/Qwen1.5-7B',
@@ -34,10 +35,11 @@ class ConfigSchema:
         "PARAM_DTYPE": ("param_dtype", str),
         "DATA_LIMIT": ("data_limit", int),
         "SEED": ("seed", int),
+        "HOLDOUT": ("holdout", int),
     }
 
     def __init__(self, model_name: str = '', max_len: int = 0, lr: float = 0.0, batch_size: int = 0,
-                 epochs: int = 0, beta: float = 0.0, param_dtype: str = 'float32', data_limit: int = 0, seed: int = 42):
+                 epochs: int = 0, beta: float = 0.0, param_dtype: str = 'float32', data_limit: int = 0, seed: int = 42, holdout: int = 0):
         self.model_name = model_name
         self.max_len = max_len
         self.lr = lr
@@ -47,6 +49,7 @@ class ConfigSchema:
         self.param_dtype = param_dtype
         self.data_limit = data_limit  # 0 = use every row
         self.seed = seed
+        self.holdout = holdout  # pairs kept out of training
         if self.model_name:
             self._validate()
 

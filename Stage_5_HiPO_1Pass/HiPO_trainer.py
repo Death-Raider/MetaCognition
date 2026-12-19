@@ -45,7 +45,11 @@ def load_dataset_rows(path=PATH_DATASET, limit=0):
 
 
 def init():
-    """Load config, tokenizer, reference model and data. Returns (config, hipo, loader)."""
+    """Load config, tokenizer, reference model and data. Returns (config, hipo, loader, holdout).
+
+    holdout: HOLDOUT pairs never trained on (None if HOLDOUT = 0). They come from the rows after the first
+    DATA_LIMIT, so the training set is the same with or without them; with DATA_LIMIT = 0, from the last rows.
+    """
     config = ConfigSchema()
     config.from_file(PATH_CONFIG)
     device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -61,22 +65,49 @@ def init():
     )
     hipo.load_reference(config.model_name)
 
-    rows = load_dataset_rows(limit=config.data_limit)
-    pairs = [pair for pair in (hipo.encode_pair(row) for row in tqdm(rows, desc="Tokenizing")) if pair]
-    logger.info(f"{len(pairs)} training pairs ({len(rows) - len(pairs)} dropped: longer than {config.max_len} tokens)")
+    rows = load_dataset_rows()
+    n_train = config.data_limit or len(rows) - config.holdout
+    if n_train + config.holdout > len(rows):
+        raise ValueError(f"DATA_LIMIT + HOLDOUT is more than the {len(rows)} rows in the dataset")
+    train_rows, held_rows = rows[:n_train], rows[n_train:n_train + config.holdout]
 
-    loader = DataLoader(pairs, batch_size=config.batch_size, shuffle=True, collate_fn=hipo.collate_fn,
-                        generator=torch.Generator().manual_seed(config.seed))
-    return config, hipo, loader
+    def encode(rows, desc):
+        pairs = [pair for pair in (hipo.encode_pair(row) for row in tqdm(rows, desc=desc)) if pair]
+        logger.info(f"{len(pairs)} {desc.lower()} pairs ({len(rows) - len(pairs)} dropped: longer than {config.max_len} tokens)")
+        return pairs
+
+    loader = DataLoader(encode(train_rows, "Training"), batch_size=config.batch_size, shuffle=True,
+                        collate_fn=hipo.collate_fn, generator=torch.Generator().manual_seed(config.seed))
+    held_pairs = encode(held_rows, "Held-out") if held_rows else []
+    holdout = DataLoader(held_pairs, batch_size=config.batch_size, collate_fn=hipo.collate_fn) if held_pairs else None
+    return config, hipo, loader, holdout
+
+
+def holdout_loss(hipo: HierarchicalPreferenceOptimization, holdout: DataLoader, stage: Stage, method: str):
+    """Loss on pairs the model never trains on: (loss, per-component losses). A training loss that keeps
+    falling while this one rises means the model is memorising the training pairs."""
+    hipo.policy_model.eval()
+    total, components = 0.0, torch.zeros(4, device=hipo.device)
+    for batch in tqdm(holdout, desc="held-out", leave=False):
+        if method == 'sft':
+            loss = hipo.sft_loss(batch, grad=False)
+        else:
+            loss, batch_components = hipo.hipo_loss(batch, stage.weights, grad=False)
+            components += batch_components
+        total += loss.item()
+    hipo.policy_model.train()
+    return total / len(holdout), (components / len(holdout)).tolist()
 
 
 def training(stages: list[Stage], hipo: HierarchicalPreferenceOptimization, loader: DataLoader,
-             method: str = 'sequential', save: bool = True, callbacks: dict | None = None):
+             method: str = 'sequential', save: bool = True, callbacks: dict | None = None,
+             holdout: DataLoader | None = None):
     """Train through the stages and return one history record per epoch.
 
     sequential: each stage continues from the previous one.
     individual / sft: each stage starts again from the base model.
     callbacks: 'batch'(model, tokenizer, loss, components), 'epoch'(same), 'set'(model, tokenizer).
+    holdout: if given, its loss is added to every epoch's record (see holdout_loss).
     """
     if method not in METHODS:
         raise ValueError(f"method must be one of {METHODS}")
@@ -112,8 +143,13 @@ def training(stages: list[Stage], hipo: HierarchicalPreferenceOptimization, load
                 "stage": index, **asdict(stage), "epoch": epoch + 1, "loss": total_loss / len(loader),
                 "component_losses": dict(zip((*COMPONENTS, "full"), (total_components / len(loader)).tolist())),
             }
+            if holdout is not None:
+                loss, components = holdout_loss(hipo, holdout, stage, method)
+                record["holdout_loss"] = loss
+                record["holdout_component_losses"] = dict(zip((*COMPONENTS, "full"), components))
             history.append(record)
-            logger.info(f"Epoch {epoch + 1} loss: {record['loss']:.4f} components: {record['component_losses']}")
+            logger.info(f"Epoch {epoch + 1} loss: {record['loss']:.4f} components: {record['component_losses']}"
+                        + (f" | held-out loss: {record['holdout_loss']:.4f}" if holdout is not None else ""))
             if save:
                 out_dir.mkdir(parents=True, exist_ok=True)
                 (out_dir / 'history.json').write_text(json.dumps(history, indent=2), encoding='utf-8')

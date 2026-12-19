@@ -78,12 +78,15 @@ def evaluate_model(model_name, tokenizer_name, args):
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = AutoModelForCausalLM.from_pretrained(model_name, dtype=torch.bfloat16).to(device)
+    # float32 on CPU: most CPUs only emulate bfloat16 and run it far slower
+    dtype = torch.bfloat16 if device == "cuda" else torch.float32
+    model = AutoModelForCausalLM.from_pretrained(model_name, dtype=dtype).to(device)
 
     # every model gets the same prompt, baselines included
     prompt = None if args.zero_shot else PATH_PROMPT_INSTRUCTION.read_text(encoding='utf-8').strip()
     results = bench(model, tokenizer, prompt_instruction=prompt, save_dir=save_dir, limit=args.limit,
-                    batch_size=args.batch_size, use_judge=not args.no_judge)
+                    batch_size=args.batch_size, use_judge=not args.no_judge,
+                    max_new_tokens=args.max_new_tokens)
     (save_dir / 'results.json').write_text(json.dumps(results.to_dict()), encoding='utf-8')
 
     del model
@@ -98,6 +101,7 @@ if __name__ == "__main__":
     parser.add_argument("--out", default=str(ROOT / "final_results"))
     parser.add_argument("--limit", type=int, default=500, help="questions per benchmark")
     parser.add_argument("--batch-size", type=int, default=20)
+    parser.add_argument("--max-new-tokens", type=int, default=1024, help="generation length per answer")
     parser.add_argument("--zero-shot", action="store_true", help="use each benchmark's own prompt, not the few-shot one")
     parser.add_argument("--no-judge", action="store_true", help="skip the GPT ratings")
     parser.add_argument("--delete-cache", action="store_true", help="delete each fine-tuned model from the cache after use")

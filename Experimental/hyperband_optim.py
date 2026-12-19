@@ -14,7 +14,7 @@ VALIDATION_QUESTIONS = 100
 
 
 def train_with_config(config):
-    _, hipo, loader = init()
+    _, hipo, loader, _ = init()
     weights = {key: config[key] for key in ("rq", "mt", "ra", "full")}
     total = sum(weights.values())
     stage = Stage("trial", lr=config["lr"], epochs=MAX_EPOCHS, **{key: w / total for key, w in weights.items()})

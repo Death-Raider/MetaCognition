@@ -31,13 +31,18 @@ Run everything from the repository root with `python -m`.
 | 2c. SFT baseline | `python -m Stage_5_HiPO_1Pass.sft_runner` | `checkpoints/sft/0-SFT/` |
 | 3. Evaluate | `python -m Experimental.eval_models --models Qwen/Qwen2.5-7B-Instruct checkpoints/individual/*` | `final_results/<model>/` |
 
-Each training run also writes its losses to `history.json`. Evaluation skips models that are already done.
+Each training run also writes its losses to `history.json`, including the loss on `HOLDOUT` pairs it never trains on:
+if the training loss keeps falling while the held-out loss rises, the model is memorising the training pairs.
+Evaluation skips models that are already done, and stops each answer once the line after `Ra:` is complete,
+since nothing after it is scored (`--max-new-tokens` caps the length, default 1024).
 `--family Qwen` evaluates the published models, `--no-judge` skips the GPT ratings.
 `python -m Experimental.hyperband_optim` searches the weights and learning rate on GSM8K train questions.
 
 ## Configuration
 
-`config.cfg` holds the model, sequence length, batch size, beta, precision, dataset size and seed.
+`config.cfg` holds the model, sequence length, batch size, beta, precision, dataset size, held-out size and seed.
+The held-out pairs are the rows right after the first `DATA_LIMIT`, so the training set is the same either way.
+On a CPU, the maths runs in float32: most CPUs only emulate bfloat16 and run it far slower.
 The segment weights, learning rate and epochs are set per stage in the runner files.
 
 `PARAM_DTYPE = float32` needs about 126 GB for a 7B model (weights, gradients, Adam state and the reference
@@ -47,7 +52,7 @@ rounding step of the weights and are lost.
 ## Method
 
 The prompt is `instructions/instruction_few_shot.txt` with the query filled in, in training and in evaluation.
-The response is `Rq`, `Mt` and `Ra` on separate lines. The loss is a weighted sum of four DPO losses: one on the
+The response is written `Rq: ...`, `Mt: ...` and `Ra: ...` on separate lines, the format the few-shot prompt asks for. The loss is a weighted sum of four DPO losses: one on the
 log-probability of each segment and one on the full response.
 
 Dataset rows have `query`, the original answers `output_a` (chosen) and `output_b` (rejected), and their

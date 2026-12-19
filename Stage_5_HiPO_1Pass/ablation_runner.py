@@ -13,5 +13,5 @@ STAGES = [
 ]
 
 if __name__ == "__main__":
-    _, hipo, loader = init()
-    training(STAGES, hipo, loader, method='individual')
+    _, hipo, loader, holdout = init()
+    training(STAGES, hipo, loader, holdout=holdout, method='individual')

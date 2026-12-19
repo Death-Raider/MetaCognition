@@ -2,15 +2,39 @@ import re
 
 import torch
 from tqdm import tqdm
+from transformers import StoppingCriteria, StoppingCriteriaList
+
+# where answer_section stops reading: the end of the first block, and the end of the "Ra:" line
+END_OF_BLOCK = re.compile(r'\n\s*(?:#+\s*)?(?:Example \d+\s*:|Question\s*:|Now follow the same)')
+RA_LABEL = re.compile(r'\bRa\b[*\s]*:[*\s]*(.*)', flags=re.DOTALL)
+END_OF_ANSWER = re.compile(r'\n|  +|\bRq\b[*\s]*:|\((?:Note|Wait)\b')
 
 
-def generate_batch(model, tokenizer, prompts, max_new_tokens=1024):
-    """Greedy completions, without the prompts."""
+class AnswerIsFinal(StoppingCriteria):
+    """Stop each sequence once more text can no longer change what answer_section reads from it."""
+
+    def __init__(self, tokenizer, prompt_length):
+        self.tokenizer = tokenizer
+        self.prompt_length = prompt_length
+
+    def __call__(self, input_ids, scores, **kwargs):
+        texts = self.tokenizer.batch_decode(input_ids[:, self.prompt_length:], skip_special_tokens=True)
+        return torch.tensor([answer_is_final(text) for text in texts], dtype=torch.bool, device=input_ids.device)
+
+
+def generate_batch(model, tokenizer, prompts, max_new_tokens=1024, stop_at_answer=True):
+    """Greedy completions, without the prompts.
+
+    stop_at_answer: end a completion as soon as its scored answer is complete (see answer_is_final).
+    Models otherwise run to max_new_tokens, repeating the answer, so this saves most of the time.
+    """
     inputs = tokenizer(prompts, return_tensors="pt", padding=True, padding_side='left').to(model.device)
+    stopping = StoppingCriteriaList([AnswerIsFinal(tokenizer, inputs['input_ids'].shape[1])]) if stop_at_answer else None
     with torch.no_grad():
         outputs = model.generate(
             **inputs,
             max_new_tokens=max_new_tokens,
+            stopping_criteria=stopping,
             do_sample=False, temperature=None, top_p=None, top_k=None,
             use_cache=True,
             pad_token_id=tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id,
@@ -28,12 +52,22 @@ def answer_section(text: str) -> str:
     the first line after "Ra:" (if there is one).
     """
     text = text.strip()
-    text = re.split(r'\n\s*(?:#+\s*)?(?:Example \d+\s*:|Question\s*:|Now follow the same)', text)[0]
-    answer = re.search(r'\bRa\b[*\s]*:[*\s]*(.*)', text, flags=re.DOTALL)
+    text = END_OF_BLOCK.split(text)[0]
+    answer = RA_LABEL.search(text)
     if answer:
         # the models also use two spaces as a line break
-        text = re.split(r'\n|  +|\bRq\b[*\s]*:|\((?:Note|Wait)\b', answer.group(1))[0]
+        text = END_OF_ANSWER.split(answer.group(1))[0]
     return text.strip()
+
+
+def answer_is_final(text: str) -> bool:
+    """True once nothing appended to `text` can change answer_section(text): the first block has ended,
+    or its "Ra:" line has. Without either, the whole text may be the answer, so generation goes on."""
+    text = text.lstrip()  # not strip(): a trailing line break is what ends the "Ra:" line
+    if END_OF_BLOCK.search(text):
+        return True
+    answer = RA_LABEL.search(text)
+    return bool(answer and END_OF_ANSWER.search(answer.group(1)))
 
 
 def evaluate(model, tokenizer, dataset, score, prompt=None, limit=None, batch_size=20, max_new_tokens=1024):
