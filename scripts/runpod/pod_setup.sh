@@ -4,6 +4,10 @@
 # Needs HF_TOKEN in the pod's environment (set when the pod is created).
 # Everything lives in /workspace (the network volume), so a new pod resumes where the last one stopped.
 set -euo pipefail
+# variables set at pod creation (HF_TOKEN, HF_PREFIX) reach the container's own process, not SSH sessions;
+# RunPod also writes them here
+if [ -f /etc/rp_environment ]; then set -a; . /etc/rp_environment; set +a; fi
+: "${HF_TOKEN:?HF_TOKEN is not set on the pod}"
 export HF_HOME=/workspace/hf PIPELINE_DIR=/workspace/pipeline
 mkdir -p "$PIPELINE_DIR"
 cd /workspace
