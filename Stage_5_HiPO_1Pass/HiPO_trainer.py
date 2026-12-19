@@ -1,5 +1,8 @@
 import json
 import os
+
+# before torch: lets the CUDA allocator reuse fragmented blocks (an OOM on an H200 had 11.6 GiB reserved but unused)
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 import random
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -136,7 +139,16 @@ def training(stages: list[Stage], hipo: HierarchicalPreferenceOptimization, load
         raise ValueError(f"method must be one of {METHODS}")
     callbacks = callbacks or {}
     out_dir = PATH_CHECKPOINTS / method
-    skip = set() if method == 'sequential' else set(filter(None, os.environ.get("HIPO_SKIP_STAGES", "").split(",")))
+    skip = set(filter(None, os.environ.get("HIPO_SKIP_STAGES", "").split(",")))
+    resume = None  # sequential: continue from the last finished stage's checkpoint (with a fresh optimizer)
+    if method == 'sequential' and skip:
+        done = [f"{i}-{s.name}" for i, s in enumerate(stages) if f"{i}-{s.name}" in skip]
+        prefix = [f"{i}-{s.name}" for i, s in enumerate(stages)][:len(done)]
+        if done != prefix or not (out_dir / done[-1]).exists():
+            logger.info(f"sequential: can't resume from {done} (need the first stages and the last one's folder); starting over")
+            skip = set()
+        else:
+            resume = out_dir / done[-1]
     history = []
     if skip and (out_dir / 'history.json').exists():
         history = [r for r in json.loads((out_dir / 'history.json').read_text(encoding='utf-8'))
@@ -147,7 +159,11 @@ def training(stages: list[Stage], hipo: HierarchicalPreferenceOptimization, load
             logger.info(f"Stage {index + 1}/{len(stages)} ({method}): {stage.name} already done, skipping")
             continue
         logger.info(f"Stage {index + 1}/{len(stages)} ({method}): {stage}")
-        if index == 0 or method != 'sequential':
+        if resume is not None:
+            logger.info(f"sequential: resuming from {resume}")
+            hipo.reset_policy(stage.lr, path=str(resume))
+            resume = None
+        elif index == 0 or method != 'sequential':
             hipo.reset_policy(stage.lr)
         hipo.set_lr(stage.lr)
         best = None  # (held-out loss, epoch, snapshot or None if that epoch's weights are the current ones)

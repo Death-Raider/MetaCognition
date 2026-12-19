@@ -164,7 +164,7 @@ def main():
         log(f"{runner}: training")
         update_status(phase="training", runner=runner)
         # stages of this runner already on the Hub (from a pod that stopped) are not trained again,
-        # except in the sequential run, where each stage needs the one before it in memory
+        # (the sequential run resumes from the last finished stage's checkpoint, with a fresh optimizer)
         finished = ",".join(k.split("/", 1)[1] for k in done)
         code = run([sys.executable, "-u", "-m", f"Stage_5_HiPO_1Pass.{runner}"], WORK / f"train_{runner}.log",
                    env={"HIPO_SKIP_STAGES": finished})

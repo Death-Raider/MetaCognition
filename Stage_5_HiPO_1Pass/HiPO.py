@@ -1,3 +1,5 @@
+import gc
+
 import torch
 import torch.nn.functional as F
 from tqdm import tqdm
@@ -46,13 +48,13 @@ class HierarchicalPreferenceOptimization:
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
 
-    def reset_policy(self, lr):
-        """(Re)start the policy from the base model with a fresh optimizer."""
+    def reset_policy(self, lr, path=None):
+        """(Re)start the policy from the base model (or the checkpoint at `path`) with a fresh optimizer."""
         self.policy_model = self.policy_optimizer = None  # free the old one before loading
         self._optimizers = []
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        self.policy_model = AutoModelForCausalLM.from_pretrained(self.model_name, dtype=self.param_dtype).to(self.device)
+        self.policy_model = AutoModelForCausalLM.from_pretrained(path or self.model_name, dtype=self.param_dtype).to(self.device)
         self.policy_model.config.use_cache = False
         self.policy_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         self.policy_model.train()
@@ -108,7 +110,11 @@ class HierarchicalPreferenceOptimization:
         """Put back the weights and optimizer state of a snapshot() of this same policy."""
         self.policy_model.load_state_dict(snapshot["model"])
         for optimizer, state in zip(self._optimizers, snapshot["optimizers"]):
+            optimizer.state.clear()  # free the current state first: never two copies of it on the GPU
             optimizer.load_state_dict(state)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()  # the new state sits at new addresses; give back the old blocks
 
     @torch.no_grad()
     def cache_reference(self, pairs, batch_size):
