@@ -41,7 +41,7 @@ since nothing after it is scored (`--max-new-tokens` caps the length, default 10
 ## Configuration
 
 `config.cfg` holds the model, sequence length, batch size, beta, precision, dataset size, held-out size and seed.
-The held-out pairs are the rows right after the first `DATA_LIMIT`, so the training set is the same either way.
+The rows are shuffled with `SEED`, then the first `DATA_LIMIT` are trained on and the next `HOLDOUT` held out, so the training set is the same either way.
 On a CPU, the maths runs in float32: most CPUs only emulate bfloat16 and run it far slower.
 The segment weights, learning rate and epochs are set per stage in the runner files.
 

@@ -3,8 +3,11 @@
 python scripts/runpod/launch.py gpus                      # GPU type ids, prices, availability
 python scripts/runpod/launch.py volume --size 300 --dc EUR-IS-4   # network volume (billed until deleted)
 python scripts/runpod/launch.py create --gpu "<id>" --budget 70   # pod in the volume's data centre
-python scripts/runpod/launch.py setup                     # install code on the pod, start the pipeline
+python scripts/runpod/launch.py setup --phase train       # install code on the pod, start the pipeline
 python scripts/runpod/launch.py watch                     # copy results every 15 min; terminate when done
+then evaluate on a cheap GPU, reading the models from the Hub:
+python scripts/runpod/launch.py create --gpu "NVIDIA RTX A5000" --rate 0.27 --budget 10 --no-volume --disk 80
+python scripts/runpod/launch.py setup --phase eval && python scripts/runpod/launch.py watch
 python scripts/runpod/launch.py status | terminate
 
 Reads RUNPOD_API_KEY and HF_TOKEN from the environment (on Windows also from the user's saved variables).
@@ -31,7 +34,7 @@ LOCAL_RESULTS = HERE.parents[1] / "final_results" / "runpod"
 IMAGE = "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404"
 HF_PREFIX = "Death-Raider/HiPO-v2-Qwen2.5-7B"
 # public repos (a free account has only 100 GB private); local copies stay on the network volume too
-PIPELINE_ARGS = "--public --keep-local"
+PIPELINE_ARGS = "--public --keep-local"  # + --phase from `setup`
 
 
 def env(name):
@@ -112,7 +115,10 @@ def sync(pod):
 
 def cmd_gpus(_):
     data = api("GET", "/catalog/gpus", params={"include": "AVAILABILITY", "product": "POD"})
-    print(json.dumps(data, indent=1)[:6000])
+    for gpu in sorted(data["gpus"], key=lambda g: g["price"].get("secure") or 99):
+        if gpu["price"].get("secure"):
+            centres = ",".join(f"{d['id']}({d['availability']})" for d in gpu.get("dataCenters") or [])
+            print(f"{gpu['id']:44} {gpu['memory']:>4} GB  ${gpu['price']['secure']:<5} {centres}")
 
 
 def cmd_volume(args):
@@ -136,10 +142,12 @@ def cmd_create(args):
         "stopAt": stop_at.strftime("%Y-%m-%dT%H:%M:%SZ"),  # the pod stops itself when the budget runs out
         "name": "hipo-qwen7b", "image": IMAGE, "cloud": "SECURE", "disk": args.disk, "ports": ["22/tcp"],
         "gpu": {"id": args.gpu, "count": 1},
-        # the network volume replaces the pod's own /workspace and outlives the pod
+        # the network volume replaces the pod's own /workspace and outlives the pod; an eval pod
+        # (--no-volume) reads the models from the Hub instead, so it can run where the volume's GPU is not
         **({"dataCenterIds": [json.loads(VOLUME.read_text())["dataCenter"]],
             "mounts": {"network": [{"volumeId": json.loads(VOLUME.read_text())["id"], "path": "/workspace"}]}}
-           if VOLUME.exists() else {}),
+           if VOLUME.exists() and not args.no_volume else {}),
+        **({"dataCenterIds": [args.dc]} if args.dc and (args.no_volume or not VOLUME.exists()) else {}),
         "env": {"PUBLIC_KEY": KEY.with_suffix(".pub").read_text().strip(), "HF_TOKEN": env("HF_TOKEN"),
                 "HF_PREFIX": HF_PREFIX},
     }
@@ -165,7 +173,7 @@ def wait_running(pod_id, timeout=1800):
     sys.exit("pod did not start in 30 minutes")
 
 
-def cmd_setup(_):
+def cmd_setup(args):
     s = state()
     pod = wait_running(s["id"])
     for attempt in range(10):  # sshd may need a moment after RUNNING
@@ -175,8 +183,9 @@ def cmd_setup(_):
         except RuntimeError:
             time.sleep(15)
     setup = "curl -fsSL https://raw.githubusercontent.com/Death-Raider/MetaCognition/main/scripts/runpod/pod_setup.sh"
-    print(ssh(pod, f"{setup} -o /workspace/pod_setup.sh && HF_PREFIX={HF_PREFIX} bash /workspace/pod_setup.sh {PIPELINE_ARGS}"))
-    log("pipeline started")
+    print(ssh(pod, f"{setup} -o /workspace/pod_setup.sh && HF_PREFIX={HF_PREFIX} bash /workspace/pod_setup.sh "
+                   f"{PIPELINE_ARGS} --phase {args.phase}"))
+    log(f"pipeline started (phase {args.phase})")
 
 
 def cmd_status(_):
@@ -231,10 +240,13 @@ if __name__ == "__main__":
     create.add_argument("--reserve", type=float, default=2, help="dollars kept back for disk and rounding")
     create.add_argument("--rate", type=float, default=5.29, help="expected $/h; a pod costing more is terminated")
     create.add_argument("--disk", type=int, default=50, help="container disk, GB (data goes on the network volume)")
+    create.add_argument("--no-volume", action="store_true", help="eval pod: no network volume, models come from the Hub")
+    create.add_argument("--dc", help="data centre for a pod without the volume (any, if left out)")
     volume = sub.add_parser("volume")
     volume.add_argument("--size", type=int, default=300, help="GB; can grow later, never shrink")
     volume.add_argument("--dc", default="EUR-IS-4", help="data centre; must offer the GPU")
-    sub.add_parser("setup")
+    setup = sub.add_parser("setup")
+    setup.add_argument("--phase", choices=["all", "train", "eval"], default="all")
     sub.add_parser("status")
     sub.add_parser("terminate")
     watch = sub.add_parser("watch")

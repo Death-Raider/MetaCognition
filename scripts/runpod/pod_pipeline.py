@@ -27,7 +27,7 @@ CHECKPOINTS = ROOT / "checkpoints"
 WORK = Path(os.environ.get("PIPELINE_DIR", "/workspace/pipeline"))
 # cheapest and most important first: if the budget runs out, the core comparison is done
 RUNNERS = [("sft_runner", "sft"), ("sequential_runner", "sequential"), ("ablation_runner", "individual")]
-STAGE_COUNTS = {"sft": 1, "sequential": 5, "individual": 8}
+STAGE_COUNTS = {"sft": 1, "sequential": 5, "individual": 4}
 
 status_lock = threading.Lock()
 
@@ -118,7 +118,14 @@ def main():
     parser.add_argument("--eval-batch-size", type=int, default=50)
     parser.add_argument("--keep-local", action="store_true", help="keep checkpoints on disk after uploading")
     parser.add_argument("--no-upload", action="store_true", help="keep checkpoints on disk only")
+    parser.add_argument("--phase", choices=["all", "train", "eval"], default="all",
+                        help="train: train and upload, then DONE (for a big GPU); "
+                             "eval: evaluate the base model and every uploaded model from the Hub (for a small GPU)")
     args = parser.parse_args()
+    if args.phase == "eval":
+        return evaluate(args, hub_models(args.hf_prefix))
+    if args.phase == "train" and args.no_upload:
+        parser.error("--phase train uploads the models for the eval pod; drop --no-upload")
     WORK.mkdir(parents=True, exist_ok=True)
     api = HfApi()
     log(f"start; Hub user {api.whoami()['name']}")
@@ -156,12 +163,33 @@ def main():
     if upload_thread.is_alive():
         upload_thread.join(timeout=3600)  # never wait more than an hour of GPU time on uploads
     if upload_thread.is_alive():
-        log("uploads still running after an hour; evaluating anyway")
+        log("uploads still running after an hour; " + ("stopping anyway" if args.phase == "train" else "evaluating anyway"))
+    if args.phase == "train":
+        missing = [f"{m}/{f.name}" for m, f in finished_stage_dirs() if f"{m}/{f.name}" not in uploaded()]
+        if missing:
+            log(f"NOT on the Hub, so the eval pod will not see them (still on the volume): {missing}")
+        update_status(phase="trained", not_uploaded=missing)
+        (WORK / "DONE").write_text(time.strftime("%Y-%m-%d %H:%M:%S"))
+        return
 
     # local copies first (no download), then the uploaded ones that were deleted locally
     local = {f"{m}/{f.name}": str(f) for m, f in finished_stage_dirs()}
     hub = {k: repo for k, repo in uploaded().items() if k not in local}
-    models = [args.base_model] + [path for _, path in sorted(local.items())] + [repo for _, repo in sorted(hub.items())]
+    evaluate(args, [path for _, path in sorted(local.items())] + [repo for _, repo in sorted(hub.items())])
+
+
+def hub_models(prefix):
+    """Every uploaded model repo, found on the Hub (an eval pod has no uploaded.json of its own)."""
+    owner, name = prefix.split("/")
+    repos = sorted(m.id for m in HfApi().list_models(author=owner, search=name) if m.id.startswith(prefix + "-"))
+    if not repos:
+        sys.exit(f"no {prefix}-* models on the Hub")
+    return repos
+
+
+def evaluate(args, models):
+    WORK.mkdir(parents=True, exist_ok=True)
+    models = [args.base_model] + models
     log(f"evaluating {len(models)} models")
     update_status(phase="evaluating", models=len(models))
     code = run([sys.executable, "-u", "-m", "Experimental.eval_models", "--models", *models,

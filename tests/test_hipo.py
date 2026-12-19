@@ -1,4 +1,6 @@
 """Runs on CPU with a tiny random Qwen2; only the Qwen2.5 tokenizer is downloaded."""
+import sys
+
 import pytest
 import torch
 from torch.utils.data import DataLoader
@@ -167,3 +169,24 @@ def test_skipped_stages_are_not_trained_and_keep_their_history(hipo, short, tmp_
     second = training(stages, hipo, loader, method="individual", callbacks={"batch": lambda *_: seen.append(hipo.lr)})
     assert seen == [2e-4] * 2  # only stage b trained
     assert [r["name"] for r in second] == ["a", "b"] and second[0] == first[0]
+
+
+def test_init_splits_shuffled_rows_without_overlap(tiny_model, tmp_path, monkeypatch):
+    config = HiPO_trainer.PATH_CONFIG.read_text(encoding="utf-8")
+    for key, value in {"MODEL_NAME": tiny_model, "DATA_LIMIT": "12", "HOLDOUT": "6", "MAX_LEN": "4096"}.items():
+        config = "\n".join(f"{key} = {value}" if line.startswith(f"{key} =") else line for line in config.splitlines())
+    (tmp_path / "config.cfg").write_text(config, encoding="utf-8")
+    monkeypatch.setattr(HiPO_trainer, "PATH_CONFIG", tmp_path / "config.cfg")
+    monkeypatch.setattr(sys.modules["ConfigSchema"], "ALLOWED_MODELS", [tiny_model])
+    _, hipo, loader, holdout = HiPO_trainer.init()
+
+    def prompt(seq):  # template + query: everything before the response
+        return hipo.tokenizer.decode([t for t, m in zip(seq["input_ids"], seq["response_mask"]) if not m])
+
+    def queries(pairs):
+        return {prompt(pair["chosen"]) for pair in pairs}
+    train, held = queries(loader.dataset), queries(holdout.dataset)
+    assert len(train) == 12 and len(held) == 6 and not train & held
+    first_rows = queries(hipo.encode_pair(row) for row in load_dataset_rows(limit=12))
+    assert train != first_rows  # shuffled with SEED, not the file's first rows
+    assert all("ref" in pair["chosen"] for pair in loader.dataset + holdout.dataset)  # CACHE_REFERENCE = 1

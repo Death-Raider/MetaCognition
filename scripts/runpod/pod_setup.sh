@@ -15,5 +15,6 @@ if [ ! -x /workspace/venv/bin/python ]; then python3 -m venv --system-site-packa
 PY=/workspace/venv/bin/python
 $PY -m pip install -q "transformers>=4.56" datasets huggingface_hub hf_transfer tqdm httpx pandas sympy protobuf sentencepiece accelerate
 $PY -c "import torch; assert torch.cuda.is_available(); print(torch.__version__, torch.cuda.get_device_name(0))"
+rm -f "$PIPELINE_DIR/DONE"  # from an earlier phase on this volume
 nohup $PY -u scripts/runpod/pod_pipeline.py --hf-prefix "$HF_PREFIX" "$@" > "$PIPELINE_DIR/console.log" 2>&1 &
 echo "pipeline started, pid $!"

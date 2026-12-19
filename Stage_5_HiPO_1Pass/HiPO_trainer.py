@@ -1,5 +1,6 @@
 import json
 import os
+import random
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -48,8 +49,9 @@ def load_dataset_rows(path=PATH_DATASET, limit=0):
 def init():
     """Load config, tokenizer, reference model and data. Returns (config, hipo, loader, holdout).
 
-    holdout: HOLDOUT pairs never trained on (None if HOLDOUT = 0). They come from the rows after the first
-    DATA_LIMIT, so the training set is the same with or without them; with DATA_LIMIT = 0, from the last rows.
+    holdout: HOLDOUT pairs never trained on (None if HOLDOUT = 0). The rows are shuffled with SEED first (the
+    file's order drifts, e.g. less maths notation early on), then the first DATA_LIMIT train and the next
+    HOLDOUT are held out, so the training set is the same with or without them.
     """
     config = ConfigSchema()
     config.from_file(PATH_CONFIG)
@@ -68,6 +70,7 @@ def init():
     hipo.load_reference(config.model_name)
 
     rows = load_dataset_rows()
+    random.Random(config.seed).shuffle(rows)
     n_train = config.data_limit or len(rows) - config.holdout
     if n_train + config.holdout > len(rows):
         raise ValueError(f"DATA_LIMIT + HOLDOUT is more than the {len(rows)} rows in the dataset")
@@ -78,9 +81,9 @@ def init():
         logger.info(f"{len(pairs)} {desc.lower()} pairs ({len(rows) - len(pairs)} dropped: longer than {config.max_len} tokens)")
         return pairs
 
+    train_pairs = encode(train_rows, "Training")
     loader = DataLoader(train_pairs, batch_size=config.batch_size, shuffle=True,
                         collate_fn=hipo.collate_fn, generator=torch.Generator().manual_seed(config.seed))
-    train_pairs = encode(train_rows, "Training")
     held_pairs = encode(held_rows, "Held-out") if held_rows else []
     if config.cache_reference:
         hipo.cache_reference(train_pairs + held_pairs, config.batch_size)
