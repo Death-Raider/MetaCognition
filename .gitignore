@@ -7,3 +7,7 @@ venv
 final_model*
 checkpoints/
 final_results/
+
+# RunPod launcher state
+scripts/runpod/pod*.json
+scripts/runpod/watch.log

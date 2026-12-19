@@ -155,3 +155,15 @@ def test_memory_savers_give_the_same_training(tiny_model, short):
     for key, state in results.items():
         for name, value in state.items():
             assert torch.allclose(value, base[name], rtol=1e-5, atol=1e-7), (key, name)
+
+
+def test_skipped_stages_are_not_trained_and_keep_their_history(hipo, short, tmp_path, monkeypatch):
+    monkeypatch.setattr(HiPO_trainer, "PATH_CHECKPOINTS", tmp_path)
+    loader = DataLoader(short, batch_size=2, collate_fn=hipo.collate_fn)
+    stages = [Stage("a", full=1.0, lr=1e-3, epochs=1), Stage("b", rq=1.0, lr=2e-4, epochs=1)]
+    first = training(stages, hipo, loader, method="individual")
+    monkeypatch.setenv("HIPO_SKIP_STAGES", "0-a")
+    seen = []
+    second = training(stages, hipo, loader, method="individual", callbacks={"batch": lambda *_: seen.append(hipo.lr)})
+    assert seen == [2e-4] * 2  # only stage b trained
+    assert [r["name"] for r in second] == ["a", "b"] and second[0] == first[0]

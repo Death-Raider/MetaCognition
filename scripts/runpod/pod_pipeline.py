@@ -61,14 +61,24 @@ def uploaded():
     return json.loads(path.read_text()) if path.exists() else {}
 
 
-def uploader(api, prefix, private, stop):
-    """Upload each finished checkpoint, record it, delete the local copy. Retries on failure."""
+MAX_TRIES = 3  # per checkpoint; e.g. a full storage quota fails every time, so give up and keep it on disk
+
+
+def uploader(api, prefix, private, stop, keep_local):
+    """Upload each finished checkpoint and record it; delete the local copy unless keep_local.
+
+    A checkpoint that fails MAX_TRIES times stays on disk (and is evaluated from there), so a blocked
+    upload never holds up the run."""
+    failures = {}
     while True:
         done = uploaded()
         for method, folder in finished_stage_dirs():
             key = f"{method}/{folder.name}"
-            if key in done:  # re-saved after a restart: the Hub already has this stage
-                shutil.rmtree(folder)
+            if key in done:
+                if not keep_local:  # re-saved after a restart: the Hub already has this stage
+                    shutil.rmtree(folder)
+                continue
+            if failures.get(key, 0) >= MAX_TRIES:
                 continue
             repo = f"{prefix}-{method}-{folder.name}"
             try:
@@ -77,19 +87,26 @@ def uploader(api, prefix, private, stop):
                 api.upload_folder(repo_id=repo, folder_path=str(folder), commit_message=f"{key} (HiPO rerun)")
                 done[key] = repo
                 (WORK / "uploaded.json").write_text(json.dumps(done, indent=2))
-                shutil.rmtree(folder)
-                log(f"uploaded and deleted {key}")
+                if not keep_local:
+                    shutil.rmtree(folder)
+                log(f"uploaded {key}" + ("" if keep_local else " and deleted the local copy"))
                 update_status(uploaded=len(done))
-            except Exception as error:  # keep the folder and try again next round
-                log(f"upload of {key} failed, will retry: {error!r}")
-        if stop.is_set() and not any(f"{m}/{f.name}" not in uploaded() for m, f in finished_stage_dirs()):
+            except Exception as error:  # keep the folder; try again next round, up to MAX_TRIES
+                failures[key] = failures.get(key, 0) + 1
+                log(f"upload of {key} failed ({failures[key]}/{MAX_TRIES}): {error!r}")
+                if failures[key] >= MAX_TRIES:
+                    update_status(upload_failed=sorted(k for k, n in failures.items() if n >= MAX_TRIES))
+        pending = [f"{m}/{f.name}" for m, f in finished_stage_dirs()
+                   if f"{m}/{f.name}" not in uploaded() and failures.get(f"{m}/{f.name}", 0) < MAX_TRIES]
+        if stop.is_set() and not pending:
             return
         time.sleep(30)
 
 
-def run(cmd, logfile):
+def run(cmd, logfile, env=None):
     with open(logfile, "a") as out:
-        return subprocess.run(cmd, cwd=ROOT, stdout=out, stderr=subprocess.STDOUT).returncode
+        return subprocess.run(cmd, cwd=ROOT, stdout=out, stderr=subprocess.STDOUT,
+                              env={**os.environ, **(env or {})}).returncode
 
 
 def main():
@@ -99,6 +116,8 @@ def main():
     parser.add_argument("--base-model", default="Qwen/Qwen2.5-7B-Instruct")
     parser.add_argument("--eval-limit", type=int, default=100, help="questions per benchmark")
     parser.add_argument("--eval-batch-size", type=int, default=50)
+    parser.add_argument("--keep-local", action="store_true", help="keep checkpoints on disk after uploading")
+    parser.add_argument("--no-upload", action="store_true", help="keep checkpoints on disk only")
     args = parser.parse_args()
     WORK.mkdir(parents=True, exist_ok=True)
     api = HfApi()
@@ -106,8 +125,10 @@ def main():
     update_status(phase="training", hf_prefix=args.hf_prefix)
 
     stop = threading.Event()
-    upload_thread = threading.Thread(target=uploader, args=(api, args.hf_prefix, not args.public, stop), daemon=True)
-    upload_thread.start()
+    upload_thread = threading.Thread(target=uploader, daemon=True,
+                                     args=(api, args.hf_prefix, not args.public, stop, args.keep_local))
+    if not args.no_upload:
+        upload_thread.start()
 
     for runner, method in RUNNERS:
         done = [k for k in uploaded() if k.startswith(f"{method}/")]
@@ -117,7 +138,11 @@ def main():
             continue
         log(f"{runner}: training")
         update_status(phase="training", runner=runner)
-        code = run([sys.executable, "-u", "-m", f"Stage_5_HiPO_1Pass.{runner}"], WORK / f"train_{runner}.log")
+        # stages of this runner already on the Hub (from a pod that stopped) are not trained again,
+        # except in the sequential run, where each stage needs the one before it in memory
+        finished = ",".join(k.split("/", 1)[1] for k in done)
+        code = run([sys.executable, "-u", "-m", f"Stage_5_HiPO_1Pass.{runner}"], WORK / f"train_{runner}.log",
+                   env={"HIPO_SKIP_STAGES": finished})
         log(f"{runner}: exit {code}")
         history = CHECKPOINTS / method / "history.json"
         if history.exists():
@@ -128,9 +153,15 @@ def main():
     log("training done; waiting for uploads")
     update_status(phase="uploading")
     stop.set()
-    upload_thread.join()
+    if upload_thread.is_alive():
+        upload_thread.join(timeout=3600)  # never wait more than an hour of GPU time on uploads
+    if upload_thread.is_alive():
+        log("uploads still running after an hour; evaluating anyway")
 
-    models = [args.base_model] + [repo for _, repo in sorted(uploaded().items())]
+    # local copies first (no download), then the uploaded ones that were deleted locally
+    local = {f"{m}/{f.name}": str(f) for m, f in finished_stage_dirs()}
+    hub = {k: repo for k, repo in uploaded().items() if k not in local}
+    models = [args.base_model] + [path for _, path in sorted(local.items())] + [repo for _, repo in sorted(hub.items())]
     log(f"evaluating {len(models)} models")
     update_status(phase="evaluating", models=len(models))
     code = run([sys.executable, "-u", "-m", "Experimental.eval_models", "--models", *models,

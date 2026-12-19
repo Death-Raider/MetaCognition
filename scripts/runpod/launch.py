@@ -1,0 +1,243 @@
+"""Start, watch and terminate the RunPod GPU pod from this computer (RunPod REST API v2).
+
+python scripts/runpod/launch.py gpus                      # GPU type ids, prices, availability
+python scripts/runpod/launch.py volume --size 300 --dc EUR-IS-4   # network volume (billed until deleted)
+python scripts/runpod/launch.py create --gpu "<id>" --budget 70   # pod in the volume's data centre
+python scripts/runpod/launch.py setup                     # install code on the pod, start the pipeline
+python scripts/runpod/launch.py watch                     # copy results every 15 min; terminate when done
+python scripts/runpod/launch.py status | terminate
+
+Reads RUNPOD_API_KEY and HF_TOKEN from the environment (on Windows also from the user's saved variables).
+The pod is created with stopAt = the time the budget runs out, so it stops even if this computer is off.
+"""
+import argparse
+import datetime as dt
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import httpx
+
+API = "https://api.runpod.io/v2"
+HERE = Path(__file__).resolve().parent
+STATE = HERE / "pod.json"  # pod id, start time, cost per hour (git-ignored)
+VOLUME = HERE / "pod-volume.json"  # network volume id and data centre (git-ignored)
+KEY = Path.home() / ".ssh" / "runpod_hipo"
+KNOWN_HOSTS = Path.home() / ".ssh" / "runpod_known_hosts"
+LOCAL_RESULTS = HERE.parents[1] / "final_results" / "runpod"
+IMAGE = "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404"
+HF_PREFIX = "Death-Raider/HiPO-v2-Qwen2.5-7B"
+# public repos (a free account has only 100 GB private); local copies stay on the network volume too
+PIPELINE_ARGS = "--public --keep-local"
+
+
+def env(name):
+    value = os.environ.get(name)
+    if not value and sys.platform == "win32":
+        import winreg
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+                value = winreg.QueryValueEx(key, name)[0]
+        except OSError:
+            value = None
+    if not value:
+        sys.exit(f"{name} is not set")
+    return value
+
+
+def api(method, path, **kwargs):
+    for attempt in range(5):
+        response = httpx.request(method, API + path, headers={"Authorization": f"Bearer {env('RUNPOD_API_KEY')}"},
+                                 timeout=60, **kwargs)
+        if response.status_code == 429:
+            time.sleep(int(response.headers.get("Retry-After", 10)))
+            continue
+        if response.status_code >= 400:
+            sys.exit(f"{method} {path} -> {response.status_code}: {response.text[:500]}")
+        return response.json() if response.content else None
+    sys.exit("rate limited")
+
+
+def log(msg):
+    line = f"{dt.datetime.now():%Y-%m-%d %H:%M:%S} {msg}"
+    print(line, flush=True)
+    with open(HERE / "watch.log", "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+def state():
+    return json.loads(STATE.read_text()) if STATE.exists() else sys.exit("no pod.json: create a pod first")
+
+
+def ssh_target(pod):
+    direct = (pod.get("ssh") or {}).get("direct")
+    if direct:
+        return direct["host"], str(direct["port"])
+    for port in (pod.get("runtime") or {}).get("ports") or []:
+        if port.get("private") == 22 and port.get("public"):
+            return port["ip"], str(port["public"])
+    return None
+
+
+def ssh_args(host, port):
+    return ["-i", str(KEY), "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={KNOWN_HOSTS}",
+            "-o", "ConnectTimeout=20", "-o", "BatchMode=yes"]
+
+
+def ssh(pod, command, check=True):
+    host, port = ssh_target(pod) or sys.exit("pod has no SSH address yet")
+    result = subprocess.run(["ssh", *ssh_args(host, port), "-p", port, f"root@{host}", command],
+                            capture_output=True, text=True)
+    if check and result.returncode != 0:
+        raise RuntimeError(result.stderr.strip()[-500:])
+    return result.stdout
+
+
+def sync(pod):
+    """Copy the pod's pipeline folder (status, logs, histories, evaluation answers) to this computer."""
+    host, port = ssh_target(pod)
+    LOCAL_RESULTS.mkdir(parents=True, exist_ok=True)
+    tar = LOCAL_RESULTS / "pipeline.tar"
+    with open(tar, "wb") as out:
+        result = subprocess.run(["ssh", *ssh_args(host, port), "-p", port, f"root@{host}",
+                                 "tar -C /workspace -cf - pipeline"], stdout=out, stderr=subprocess.PIPE)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.decode(errors="replace")[-300:])
+    subprocess.run(["tar", "-xf", str(tar), "-C", str(LOCAL_RESULTS)], check=True)
+    tar.unlink()
+
+
+def cmd_gpus(_):
+    data = api("GET", "/catalog/gpus", params={"include": "AVAILABILITY", "product": "POD"})
+    print(json.dumps(data, indent=1)[:6000])
+
+
+def cmd_volume(args):
+    if VOLUME.exists():
+        sys.exit(f"{VOLUME} exists: {VOLUME.read_text()}")
+    volume = api("POST", "/network-volumes", json={"name": "hipo-workspace", "size": args.size, "dataCenter": args.dc})
+    VOLUME.write_text(json.dumps({"id": volume["id"], "dataCenter": volume["dataCenter"], "size": volume["size"]}, indent=2))
+    log(f"created network volume {volume['id']}: {volume['size']} GB in {volume['dataCenter']}")
+
+
+def cmd_create(args):
+    if STATE.exists():
+        sys.exit(f"{STATE} exists: a pod may still be running. Terminate it or delete the file first.")
+    if not KEY.exists():
+        KEY.parent.mkdir(exist_ok=True)
+        subprocess.run(["ssh-keygen", "-t", "ed25519", "-N", "", "-C", "runpod-hipo", "-f", str(KEY)], check=True,
+                       capture_output=True)
+    hours = (args.budget - args.reserve) / args.rate
+    stop_at = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=hours)
+    body = {
+        "stopAt": stop_at.strftime("%Y-%m-%dT%H:%M:%SZ"),  # the pod stops itself when the budget runs out
+        "name": "hipo-qwen7b", "image": IMAGE, "cloud": "SECURE", "disk": args.disk, "ports": ["22/tcp"],
+        "gpu": {"id": args.gpu, "count": 1},
+        # the network volume replaces the pod's own /workspace and outlives the pod
+        **({"dataCenterIds": [json.loads(VOLUME.read_text())["dataCenter"]],
+            "mounts": {"network": [{"volumeId": json.loads(VOLUME.read_text())["id"], "path": "/workspace"}]}}
+           if VOLUME.exists() else {}),
+        "env": {"PUBLIC_KEY": KEY.with_suffix(".pub").read_text().strip(), "HF_TOKEN": env("HF_TOKEN"),
+                "HF_PREFIX": HF_PREFIX},
+    }
+    pod = api("POST", "/pods", json=body)
+    cost = float(pod.get("cost") or 0)
+    if not cost or cost > args.rate * 1.02:  # the stop time assumed --rate
+        api("DELETE", f"/pods/{pod['id']}")
+        sys.exit(f"pod costs ${cost}/h, not about ${args.rate}/h: terminated it again")
+    STATE.write_text(json.dumps({"id": pod["id"], "created": time.time(), "cost_per_hour": cost,
+                                 "stop_at": stop_at.isoformat(), "budget": args.budget}, indent=2))
+    log(f"created pod {pod['id']} at ${cost}/h; stops itself at {stop_at:%Y-%m-%d %H:%M} UTC ({hours:.1f} h)")
+
+
+def wait_running(pod_id, timeout=1800):
+    start = time.time()
+    while time.time() - start < timeout:
+        pod = api("GET", f"/pods/{pod_id}")
+        if pod["status"] == "RUNNING" and ssh_target(pod):
+            return pod
+        if pod["status"] in ("ERROR", "TERMINATED", "EXITED"):
+            sys.exit(f"pod is {pod['status']}")
+        time.sleep(15)
+    sys.exit("pod did not start in 30 minutes")
+
+
+def cmd_setup(_):
+    s = state()
+    pod = wait_running(s["id"])
+    for attempt in range(10):  # sshd may need a moment after RUNNING
+        try:
+            ssh(pod, "echo ok")
+            break
+        except RuntimeError:
+            time.sleep(15)
+    setup = "curl -fsSL https://raw.githubusercontent.com/Death-Raider/MetaCognition/main/scripts/runpod/pod_setup.sh"
+    print(ssh(pod, f"{setup} -o /workspace/pod_setup.sh && HF_PREFIX={HF_PREFIX} bash /workspace/pod_setup.sh {PIPELINE_ARGS}"))
+    log("pipeline started")
+
+
+def cmd_status(_):
+    s = state()
+    pod = api("GET", f"/pods/{s['id']}")
+    spent = (time.time() - s["created"]) / 3600 * s["cost_per_hour"]
+    print(f"pod {pod['status']}, ${s['cost_per_hour']}/h, about ${spent:.2f} so far of ${s['budget']}")
+    if pod["status"] == "RUNNING" and ssh_target(pod):
+        print(ssh(pod, "cat /workspace/pipeline/status.json; tail -5 /workspace/pipeline/pipeline.log", check=False))
+
+
+def cmd_terminate(_):
+    s = state()
+    api("DELETE", f"/pods/{s['id']}")
+    STATE.rename(STATE.with_name(f"pod-{s['id']}-terminated.json"))
+    log(f"terminated pod {s['id']}")
+
+
+def cmd_watch(args):
+    """Every 15 min: copy results here. When the pipeline is DONE or the pod has stopped: final copy, terminate."""
+    s = state()
+    while True:
+        pod = api("GET", f"/pods/{s['id']}")
+        spent = (time.time() - s["created"]) / 3600 * s["cost_per_hour"]
+        if pod["status"] != "RUNNING":
+            log(f"pod is {pod['status']} (about ${spent:.2f}); terminating")
+            cmd_terminate(args)
+            return
+        try:
+            done = ssh(pod, "test -f /workspace/pipeline/DONE && echo yes || echo no").strip() == "yes"
+            sync(pod)
+            status = json.loads((LOCAL_RESULTS / "pipeline" / "status.json").read_text())
+            log(f"about ${spent:.2f}; phase {status.get('phase')}, runner {status.get('runner')}, "
+                f"uploaded {status.get('uploaded', 0)}")
+        except Exception as error:  # network blip: try again next round
+            log(f"check failed: {error}")
+            done = False
+        if done:
+            log("pipeline DONE; results copied; terminating")
+            cmd_terminate(args)
+            return
+        time.sleep(args.every * 60)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("gpus")
+    create = sub.add_parser("create")
+    create.add_argument("--gpu", required=True, help="GPU type id from `gpus`")
+    create.add_argument("--budget", type=float, default=70, help="total dollars; sets the pod's stop time")
+    create.add_argument("--reserve", type=float, default=2, help="dollars kept back for disk and rounding")
+    create.add_argument("--rate", type=float, default=5.29, help="expected $/h; a pod costing more is terminated")
+    create.add_argument("--disk", type=int, default=50, help="container disk, GB (data goes on the network volume)")
+    volume = sub.add_parser("volume")
+    volume.add_argument("--size", type=int, default=300, help="GB; can grow later, never shrink")
+    volume.add_argument("--dc", default="EUR-IS-4", help="data centre; must offer the GPU")
+    sub.add_parser("setup")
+    sub.add_parser("status")
+    sub.add_parser("terminate")
+    watch = sub.add_parser("watch")
+    watch.add_argument("--every", type=int, default=15, help="minutes between checks")
+    args = parser.parse_args()
+    globals()[f"cmd_{args.command}"](args)

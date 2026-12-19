@@ -1,4 +1,5 @@
 import json
+import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -112,14 +113,23 @@ def training(stages: list[Stage], hipo: HierarchicalPreferenceOptimization, load
     individual / sft: each stage starts again from the base model.
     callbacks: 'batch'(model, tokenizer, loss, components), 'epoch'(same), 'set'(model, tokenizer).
     holdout: if given, its loss is added to every epoch's record (see holdout_loss).
+    HIPO_SKIP_STAGES (environment, comma-separated "<n>-<name>"): individual / sft stages already finished
+    elsewhere, e.g. by a pod that was stopped. They are skipped and history.json keeps their records.
     """
     if method not in METHODS:
         raise ValueError(f"method must be one of {METHODS}")
     callbacks = callbacks or {}
     out_dir = PATH_CHECKPOINTS / method
+    skip = set() if method == 'sequential' else set(filter(None, os.environ.get("HIPO_SKIP_STAGES", "").split(",")))
     history = []
+    if skip and (out_dir / 'history.json').exists():
+        history = [r for r in json.loads((out_dir / 'history.json').read_text(encoding='utf-8'))
+                   if f"{r['stage']}-{r['name']}" in skip]
 
     for index, stage in enumerate(stages):
+        if f"{index}-{stage.name}" in skip:
+            logger.info(f"Stage {index + 1}/{len(stages)} ({method}): {stage.name} already done, skipping")
+            continue
         logger.info(f"Stage {index + 1}/{len(stages)} ({method}): {stage}")
         if index == 0 or method != 'sequential':
             hipo.reset_policy(stage.lr)
