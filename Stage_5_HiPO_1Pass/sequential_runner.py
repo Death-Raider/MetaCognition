@@ -1,5 +1,5 @@
 """Train one model through all stages in order: python -m Stage_5_HiPO_1Pass.sequential_runner"""
-from Stage_5_HiPO_1Pass.HiPO_trainer import Stage, init, training
+from Stage_5_HiPO_1Pass.HiPO_trainer import Stage, init, trained_elsewhere, training
 
 STAGES = [
     Stage("Rq-bias",   rq=0.60, mt=0.15, ra=0.15, full=0.10, lr=1e-5),  # stronger query alignment
@@ -9,6 +9,6 @@ STAGES = [
     Stage("balanced",  rq=0.35, mt=0.30, ra=0.15, full=0.25, lr=5e-6),  # note: weights sum to 1.05
 ]
 
-if __name__ == "__main__":
+if __name__ == "__main__" and not trained_elsewhere("sequential"):
     config, hipo, loader, holdout = init()
     training(STAGES, hipo, loader, holdout=holdout, method='sequential', early_stop=config.early_stop)

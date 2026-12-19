@@ -92,6 +92,15 @@ def init():
     return config, hipo, loader, holdout
 
 
+def trained_elsewhere(method: str) -> bool:
+    """True if checkpoints/<method>/ELSEWHERE exists: another pod trains this method, so a runner here exits.
+    (The pipeline of a pod that is already running can't be given new arguments; its runners read this.)"""
+    flag = PATH_CHECKPOINTS / method / "ELSEWHERE"
+    if flag.exists():
+        logger.info(f"{method}: trained elsewhere ({flag.read_text(encoding='utf-8').strip()}); nothing to do here")
+    return flag.exists()
+
+
 def holdout_loss(hipo: HierarchicalPreferenceOptimization, holdout: DataLoader, stage: Stage, method: str):
     """Loss on pairs the model never trains on: (loss, per-component losses). A training loss that keeps
     falling while this one rises means the model is memorising the training pairs."""

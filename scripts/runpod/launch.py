@@ -9,6 +9,7 @@ then evaluate on a cheap GPU, reading the models from the Hub:
 python scripts/runpod/launch.py create --gpu "NVIDIA A40" --rate 0.59 --budget 20 --no-volume --disk 80
 python scripts/runpod/launch.py setup --phase eval && python scripts/runpod/launch.py watch
 python scripts/runpod/launch.py status | terminate
+--name NAME (before the command) handles a second pod alongside: pod-NAME.json, results in final_results/runpod/NAME/
 
 Reads RUNPOD_API_KEY and HF_TOKEN from the environment (on Windows also from the user's saved variables).
 The pod is created with stopAt = the time the budget runs out, so it stops even if this computer is off.
@@ -26,7 +27,8 @@ import httpx
 
 API = "https://api.runpod.io/v2"
 HERE = Path(__file__).resolve().parent
-STATE = HERE / "pod.json"  # pod id, start time, cost per hour (git-ignored)
+STATE = HERE / "pod.json"  # pod id, start time, cost per hour (git-ignored); see use_name
+NAME = ""
 VOLUME = HERE / "pod-volume.json"  # network volume id and data centre (git-ignored)
 KEY = Path.home() / ".ssh" / "runpod_hipo"
 KNOWN_HOSTS = Path.home() / ".ssh" / "runpod_known_hosts"
@@ -35,6 +37,17 @@ IMAGE = "runpod/pytorch:1.0.2-cu1281-torch280-ubuntu2404"
 HF_PREFIX = "Death-Raider/HiPO-v2-Olmo3-7B"
 # public repos (a free account has only 100 GB private); local copies stay on the network volume too
 PIPELINE_ARGS = "--public --keep-local"  # + --phase from `setup`
+
+
+def use_name(name):
+    """Work on the pod called `name` (state pod-<name>.json, results in final_results/runpod/<name>/)."""
+    global STATE, NAME
+    NAME = name or ""
+    STATE = HERE / (f"pod-{name}.json" if name else "pod.json")
+
+
+def sync_dir():
+    return LOCAL_RESULTS / NAME if NAME else LOCAL_RESULTS
 
 
 def env(name):
@@ -102,14 +115,15 @@ def ssh(pod, command, check=True):
 def sync(pod):
     """Copy the pod's pipeline folder (status, logs, histories, evaluation answers) to this computer."""
     host, port = ssh_target(pod)
-    LOCAL_RESULTS.mkdir(parents=True, exist_ok=True)
-    tar = LOCAL_RESULTS / "pipeline.tar"
+    local = sync_dir()
+    local.mkdir(parents=True, exist_ok=True)
+    tar = local / "pipeline.tar"
     with open(tar, "wb") as out:
         result = subprocess.run(["ssh", *ssh_args(host, port), "-p", port, f"root@{host}",
                                  "tar -C /workspace -cf - pipeline"], stdout=out, stderr=subprocess.PIPE)
     if result.returncode != 0:
         raise RuntimeError(result.stderr.decode(errors="replace")[-300:])
-    subprocess.run(["tar", "-xf", str(tar), "-C", str(LOCAL_RESULTS)], check=True)
+    subprocess.run(["tar", "-xf", str(tar), "-C", str(local)], check=True)
     tar.unlink()
 
 
@@ -140,7 +154,7 @@ def cmd_create(args):
     stop_at = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=hours)
     body = {
         "stopAt": stop_at.strftime("%Y-%m-%dT%H:%M:%SZ"),  # the pod stops itself when the budget runs out
-        "name": "hipo-olmo3-7b", "image": IMAGE, "cloud": "SECURE", "disk": args.disk, "ports": ["22/tcp"],
+        "name": "hipo-olmo3-7b" + (f"-{NAME}" if NAME else ""), "image": IMAGE, "cloud": "SECURE", "disk": args.disk, "ports": ["22/tcp"],
         "gpu": {"id": args.gpu, "count": 1},
         # the network volume replaces the pod's own /workspace and outlives the pod; an eval pod
         # (--no-volume) reads the models from the Hub instead, so it can run where the volume's GPU is not
@@ -186,9 +200,12 @@ def cmd_setup(args):
     repo = "/workspace/MetaCognition"
     fetch = (f"if [ -d {repo} ]; then git -C {repo} pull -q; "
              f"else git clone -q https://github.com/Death-Raider/MetaCognition.git {repo}; fi")
+    pipeline_args = PIPELINE_ARGS.replace(" --keep-local", "") if args.no_keep_local else PIPELINE_ARGS
+    if args.runners:
+        pipeline_args += f" --runners {args.runners}"
     print(ssh(pod, f"{fetch} && HF_PREFIX={HF_PREFIX} bash {repo}/scripts/runpod/pod_setup.sh "
-                   f"{PIPELINE_ARGS} --phase {args.phase}"))
-    log(f"pipeline started (phase {args.phase})")
+                   f"{pipeline_args} --phase {args.phase}"))
+    log(f"pipeline started{' on ' + NAME if NAME else ''} (phase {args.phase}{', ' + args.runners if args.runners else ''})")
 
 
 def cmd_status(_):
@@ -219,20 +236,20 @@ def cmd_watch(args):
             continue
         spent = (time.time() - s["created"]) / 3600 * s["cost_per_hour"]
         if pod["status"] != "RUNNING":
-            log(f"pod is {pod['status']} (about ${spent:.2f}); terminating")
+            log(f"{NAME + ': ' if NAME else ''}pod is {pod['status']} (about ${spent:.2f}); terminating")
             cmd_terminate(args)
             return
         try:
             done = ssh(pod, "test -f /workspace/pipeline/DONE && echo yes || echo no").strip() == "yes"
             sync(pod)
-            status = json.loads((LOCAL_RESULTS / "pipeline" / "status.json").read_text())
-            log(f"about ${spent:.2f}; phase {status.get('phase')}, runner {status.get('runner')}, "
+            status = json.loads((sync_dir() / "pipeline" / "status.json").read_text())
+            log(f"{NAME + ': ' if NAME else ''}about ${spent:.2f}; phase {status.get('phase')}, runner {status.get('runner')}, "
                 f"uploaded {status.get('uploaded', 0)}")
         except Exception as error:  # network blip: try again next round
             log(f"check failed: {error}")
             done = False
         if done:
-            log("pipeline DONE; results copied; terminating")
+            log(f"{NAME + ': ' if NAME else ''}pipeline DONE; results copied; terminating")
             cmd_terminate(args)
             return
         time.sleep(args.every * 60)
@@ -240,6 +257,7 @@ def cmd_watch(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--name", default="", help="a second pod alongside the main one (not 'volume')")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("gpus")
     create = sub.add_parser("create")
@@ -255,9 +273,14 @@ if __name__ == "__main__":
     volume.add_argument("--dc", default="EUR-IS-4", help="data centre; must offer the GPU")
     setup = sub.add_parser("setup")
     setup.add_argument("--phase", choices=["all", "train", "eval"], default="all")
+    setup.add_argument("--runners", help="train only these, e.g. individual (default: all)")
+    setup.add_argument("--no-keep-local", action="store_true", help="delete each checkpoint once uploaded (no volume)")
     sub.add_parser("status")
     sub.add_parser("terminate")
     watch = sub.add_parser("watch")
     watch.add_argument("--every", type=int, default=15, help="minutes between checks")
     args = parser.parse_args()
+    if args.name == "volume":
+        parser.error("--name volume would clash with pod-volume.json")
+    use_name(args.name)
     globals()[f"cmd_{args.command}"](args)

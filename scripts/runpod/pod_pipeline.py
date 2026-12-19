@@ -129,6 +129,7 @@ def main():
     parser.add_argument("--eval-batch-size", type=int, default=32)
     parser.add_argument("--keep-local", action="store_true", help="keep checkpoints on disk after uploading")
     parser.add_argument("--no-upload", action="store_true", help="keep checkpoints on disk only")
+    parser.add_argument("--runners", help="comma-separated methods to train, e.g. individual (default: all)")
     parser.add_argument("--phase", choices=["all", "train", "eval"], default="all",
                         help="train: train and upload, then DONE (for a big GPU); "
                              "eval: evaluate the base model and every uploaded model from the Hub (for a small GPU)")
@@ -148,7 +149,13 @@ def main():
     if not args.no_upload:
         upload_thread.start()
 
+    wanted = set(args.runners.split(",")) if args.runners else {m for _, m in RUNNERS}
+    unknown = wanted - {m for _, m in RUNNERS}
+    if unknown:
+        parser.error(f"unknown --runners {sorted(unknown)}")
     for runner, method in RUNNERS:
+        if method not in wanted:
+            continue
         done = [k for k in uploaded() if k.startswith(f"{method}/")]
         on_disk = list((CHECKPOINTS / method).glob("*-*"))
         if len(done) + len(on_disk) >= STAGE_COUNTS[method]:
