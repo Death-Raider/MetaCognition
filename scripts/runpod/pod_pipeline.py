@@ -143,11 +143,16 @@ def main():
     parser.add_argument("--keep-local", action="store_true", help="keep checkpoints on disk after uploading")
     parser.add_argument("--no-upload", action="store_true", help="keep checkpoints on disk only")
     parser.add_argument("--runners", help="comma-separated methods to train, e.g. individual (default: all)")
+    parser.add_argument("--only", help="eval: just these models, comma-separated repo suffixes after --hf-prefix "
+                        "(e.g. individual-1-Rq-only), without the base model and baselines (already scored)")
     parser.add_argument("--phase", choices=["all", "train", "eval"], default="all",
                         help="train: train and upload, then DONE (for a big GPU); "
                              "eval: evaluate the base model and every uploaded model from the Hub (for a small GPU)")
     args = parser.parse_args()
     if args.phase == "eval":
+        if args.only:
+            args.skip_reference = True  # the base model stays the tokenizer fallback
+            return evaluate(args, [f"{args.hf_prefix}-{s}" for s in args.only.split(",")])
         return evaluate(args, hub_models(args.hf_prefix))
     if args.phase == "train" and args.no_upload:
         parser.error("--phase train uploads the models for the eval pod; drop --no-upload")
@@ -234,7 +239,7 @@ def hub_models(prefix):
 
 def evaluate(args, models):
     WORK.mkdir(parents=True, exist_ok=True)
-    models = [args.base_model, *args.baselines] + models
+    models = ([] if getattr(args, "skip_reference", False) else [args.base_model, *args.baselines]) + models
     log(f"evaluating {len(models)} models" + (" in the chat template" if CONFIG.chat_template else ""))
     update_status(phase="evaluating", models=len(models))
     code = run([sys.executable, "-u", "-m", "Experimental.eval_models", "--models", *models,

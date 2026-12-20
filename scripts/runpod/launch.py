@@ -209,6 +209,8 @@ def cmd_setup(args):
     pipeline_args = PIPELINE_ARGS.replace(" --keep-local", "") if args.no_keep_local else PIPELINE_ARGS
     if args.runners:
         pipeline_args += f" --runners {args.runners}"
+    if getattr(args, "only", None):
+        pipeline_args += f" --only {args.only}"
     print(ssh(pod, f"{fetch} && HF_PREFIX={HF_PREFIX} bash {repo}/scripts/runpod/pod_setup.sh "
                    f"{pipeline_args} --phase {args.phase}"))
     log(f"pipeline started{' on ' + NAME if NAME else ''} (phase {args.phase}{', ' + args.runners if args.runners else ''})")
@@ -280,6 +282,7 @@ if __name__ == "__main__":
     setup = sub.add_parser("setup")
     setup.add_argument("--phase", choices=["all", "train", "eval"], default="all")
     setup.add_argument("--runners", help="train only these, e.g. individual (default: all)")
+    setup.add_argument("--only", help="eval phase: just these models, e.g. individual-1-Rq-only,sequential-4-balanced")
     setup.add_argument("--no-keep-local", action="store_true", help="delete each checkpoint once uploaded (no volume)")
     sub.add_parser("status")
     sub.add_parser("terminate")
