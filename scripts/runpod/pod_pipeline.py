@@ -12,6 +12,7 @@ Needs HF_TOKEN with write access in the environment.
 """
 import argparse
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -54,13 +55,25 @@ def log(msg):
         f.write(line + "\n")
 
 
-def finished_stage_dirs():
-    """Stage folders whose save has finished: tokenizer files are written last, then nothing changes."""
+def saved_stage_dirs():
+    """Stage folders with a save in them, finished or still settling: tokenizer files are written last."""
     for method in STAGE_COUNTS:
         for folder in sorted((CHECKPOINTS / method).glob("*-*")):
-            if folder.is_dir() and (folder / "tokenizer_config.json").exists() \
-                    and time.time() - max(p.stat().st_mtime for p in folder.iterdir()) > 60:
+            if folder.is_dir() and (folder / "tokenizer_config.json").exists():
                 yield method, folder
+
+
+def finished_stage_dirs():
+    """Saved stage folders that have not changed for a minute, so safe to upload."""
+    for method, folder in saved_stage_dirs():
+        if time.time() - max(p.stat().st_mtime for p in folder.iterdir()) > 60:
+            yield method, folder
+
+
+def stage_names(runner):
+    """The "<n>-<name>" folder names of a runner's stages, read from its STAGES list."""
+    text = (ROOT / "Stage_5_HiPO_1Pass" / f"{runner}.py").read_text(encoding="utf-8")
+    return [f"{i}-{name}" for i, name in enumerate(re.findall(r'Stage\(\s*"([^"]+)"', text))]
 
 
 def uploaded():
@@ -103,7 +116,7 @@ def uploader(api, prefix, private, stop, keep_local):
                 log(f"upload of {key} failed ({failures[key]}/{MAX_TRIES}): {error!r}")
                 if failures[key] >= MAX_TRIES:
                     update_status(upload_failed=sorted(k for k, n in failures.items() if n >= MAX_TRIES))
-        pending = [f"{m}/{f.name}" for m, f in finished_stage_dirs()
+        pending = [f"{m}/{f.name}" for m, f in saved_stage_dirs()
                    if f"{m}/{f.name}" not in uploaded() and failures.get(f"{m}/{f.name}", 0) < MAX_TRIES]
         if stop.is_set() and not pending:
             return
@@ -141,7 +154,8 @@ def main():
     WORK.mkdir(parents=True, exist_ok=True)
     api = HfApi()
     log(f"start; Hub user {api.whoami()['name']}")
-    update_status(phase="training", hf_prefix=args.hf_prefix)
+    update_status(phase="training", hf_prefix=args.hf_prefix, error=None)  # an old run's error is not ours
+    errors = []
 
     stop = threading.Event()
     upload_thread = threading.Thread(target=uploader, daemon=True,
@@ -167,15 +181,26 @@ def main():
         # (the sequential run resumes from the last finished stage's checkpoint, with a fresh optimizer)
         # ... and nor are stages saved here but not uploaded yet (a pipeline restarted between save and upload)
         saved = {f.name for f in on_disk if (f / "tokenizer_config.json").exists()}
-        finished = ",".join(sorted({k.split("/", 1)[1] for k in done} | saved))
-        code = run([sys.executable, "-u", "-m", f"Stage_5_HiPO_1Pass.{runner}"], WORK / f"train_{runner}.log",
-                   env={"HIPO_SKIP_STAGES": finished})
-        log(f"{runner}: exit {code}")
-        history = CHECKPOINTS / method / "history.json"
-        if history.exists():
-            shutil.copy(history, WORK / f"history_{method}.json")
-        if code != 0:
-            update_status(error=f"{runner} exited {code}")
+        finished = sorted({k.split("/", 1)[1] for k in done} | saved)
+        # independent stages each run in a fresh process: swapping in a new model inside one process left
+        # the old one's optimizer on the GPU (the Mt-only OOM of 2026-12-20). The sequential run keeps one
+        # model throughout, so it stays a single process.
+        names = stage_names(runner)
+        batches = ([[n] for n in names if n not in finished] if method != "sequential" else [None])
+        for only in batches:
+            skip = finished if only is None else [n for n in names if n not in only]
+            code = run([sys.executable, "-u", "-m", f"Stage_5_HiPO_1Pass.{runner}"], WORK / f"train_{runner}.log",
+                       env={"HIPO_SKIP_STAGES": ",".join(skip)})
+            log(f"{runner}{'' if only is None else ' ' + only[0]}: exit {code}")
+            history = CHECKPOINTS / method / "history.json"
+            if history.exists():
+                shutil.copy(history, WORK / f"history_{method}.json")
+            if code != 0:
+                errors.append(f"{runner}{'' if only is None else ' ' + only[0]} exited {code}")
+                update_status(error="; ".join(errors))
+                break
+            if only is not None:
+                finished.append(only[0])
 
     log("training done; waiting for uploads")
     update_status(phase="uploading")
@@ -185,10 +210,10 @@ def main():
     if upload_thread.is_alive():
         log("uploads still running after an hour; " + ("stopping anyway" if args.phase == "train" else "evaluating anyway"))
     if args.phase == "train":
-        missing = [f"{m}/{f.name}" for m, f in finished_stage_dirs() if f"{m}/{f.name}" not in uploaded()]
+        missing = [f"{m}/{f.name}" for m, f in saved_stage_dirs() if f"{m}/{f.name}" not in uploaded()]
         if missing:
             log(f"NOT on the Hub, so the eval pod will not see them (still on the volume): {missing}")
-        update_status(phase="trained", not_uploaded=missing)
+        update_status(phase="failed" if errors else "trained", not_uploaded=missing)
         (WORK / "DONE").write_text(time.strftime("%Y-%m-%d %H:%M:%S"))
         return
 

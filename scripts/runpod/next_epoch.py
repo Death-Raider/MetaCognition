@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import launch  # noqa: E402
 
 READ = ("for m in sft sequential individual; do f=/workspace/MetaCognition/checkpoints/$m/history.json; "
-        "[ -f $f ] && echo \"@@$m\" && cat $f; done; echo @@end")
+        "[ -f $f ] && echo \"@@$m\" && cat $f && echo; done; echo @@end")
 
 
 def records(pod):
