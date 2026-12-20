@@ -89,7 +89,9 @@ def evaluate_model(model_name, tokenizer_name, args):
     model = AutoModelForCausalLM.from_pretrained(model_name, dtype=dtype).to(device)
 
     # every model gets the same prompt, baselines included
-    prompt = None if args.zero_shot else PATH_PROMPT_INSTRUCTION.read_text(encoding='utf-8').strip()
+    prompt_path = Path(args.prompt_file) if args.prompt_file else PATH_PROMPT_INSTRUCTION
+    prompt_path = prompt_path if prompt_path.is_absolute() else ROOT / prompt_path
+    prompt = None if args.zero_shot else prompt_path.read_text(encoding='utf-8').strip()
     results = bench(model, tokenizer, prompt_instruction=prompt, save_dir=save_dir, limit=args.limit,
                     batch_size=args.batch_size, use_judge=not args.no_judge,
                     max_new_tokens=args.max_new_tokens, chat=args.chat_template)
@@ -109,6 +111,8 @@ if __name__ == "__main__":
     parser.add_argument("--batch-size", type=int, default=20)
     parser.add_argument("--max-new-tokens", type=int, default=1024, help="generation length per answer")
     parser.add_argument("--zero-shot", action="store_true", help="use each benchmark's own prompt, not the few-shot one")
+    parser.add_argument("--prompt-file", help="prompt template with {query}, relative to the repo "
+                        "(default: the few-shot Rq/Mt/Ra prompt training uses)")
     parser.add_argument("--chat-template", action="store_true",
                         help="prompt as the user turn of each model's chat template (models trained with CHAT_TEMPLATE = 1)")
     parser.add_argument("--tokenizer", help="for --models repos that ship no tokenizer of their own")

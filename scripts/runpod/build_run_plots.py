@@ -24,6 +24,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from matplotlib.ticker import MaxNLocator
+from IPython.display import display
 
 HERE = Path.cwd()
 REPO = HERE.parents[1]
@@ -44,6 +45,29 @@ plt.rcParams.update({
     "axes.grid": True, "grid.color": GRID, "grid.linewidth": 0.8, "axes.axisbelow": True,
     "lines.linewidth": 1.8, "lines.markersize": 5, "legend.frameon": False,
 })"""),
+md("""## Findings (run finished 20 Dec 2026)
+
+**Training.** All 10 models are on the Hub (`Death-Raider/HiPO-v2-Olmo3-7B-*`). Each stage peaked at 116.5 GiB
+of GPU memory once every independent stage ran in its own process (the H200's 140 GiB "in use" is PyTorch's
+reserved pool, not a leak).
+* Every preference stage drives its *training* loss to about 0 within 2-3 epochs while the held-out loss
+  bottoms out at epoch 1-3 and then rises: the stages memorise the 2,000 pairs. Early stopping keeps the
+  epoch before that (ringed below). Plain DPO is the exception: its held-out loss was still falling at epoch 5.
+* The sequential stages end with a higher held-out loss (0.17 → 0.29) than the single-stage runs (DPO 0.069,
+  Rq-only 0.12, Mt-only 0.10, Ra-only 0.14), since each stage starts from an already-sharpened model.
+* Ra-only's kept model has a held-out **Rq** loss of 1.08, worse than an untrained model's 0.69: preferring better
+  final answers alone pushed the query restatements the wrong way.
+* Held-out loss does not predict benchmark accuracy (correlation -0.07 over the 9 preference models).
+
+**Evaluation** (all 12 models, 430 questions each; full analysis in `analysis.ipynb`):
+* HiPO sequential is our best (full-bias 45.4% re-graded vs our DPO 43.1%, our SFT 42.1%), a small gain that
+  is not yet significant at this size (vs SFT p = 0.06; vs DPO p = 0.13). AllenAI's own DPO (50.1%) is still best.
+* The sequential HiPO models stopped writing the Rq/Mt/Ra format (0% from stage 2) and write longer answers
+  (median ~1,230 characters vs 866 for DPO), with 8-11% cut off at the token limit and more looping.
+  Likely cause: the segment-label tokens are in no loss term (component 0 in `HiPO.encode`).
+* Ra-only is the worst model (31.7%), significantly below our SFT. Rq-only and Mt-only match plain DPO.
+* Our SFT step costs 6.8 points against AllenAI's SFT, more than any preference stage gains back.
+* The eval's exact match undercounts by 7-14 points; use the re-graded or judge numbers."""),
 md("## Fetch the latest data"),
 code("""sys.path.insert(0, str(REPO / "scripts" / "runpod"))
 import launch
@@ -190,6 +214,43 @@ last = pd.concat([last, epochs[~epochs.set_index(["method", "stage"]).index.isin
                   .sort_values("epoch").groupby(["method", "stage"]).tail(1)])
 cols_show = ["method", "name", "epoch", "kept", "lr", "loss", "holdout_loss", "held_Rq", "held_Mt", "held_Ra", "held_full", "peak_gpu_gib"]
 last[[c for c in cols_show if c in last]].round({c: 4 for c in cols_show if c != "lr"}).reset_index(drop=True)"""),
+md("""## Evaluation: each kept model's benchmark result
+
+Re-graded accuracy (mean over GSM8K, MATH-500, Gaokao-2023-EN, MinervaMath, AIME-24) from `analysis.ipynb`
+(run `scripts/runpod/answer_check.py`, then that notebook, to refresh `analysis_tables.csv`), joined to the epoch
+each stage kept."""),
+code("""tables = HERE / "analysis_tables.csv"
+if tables.exists():
+    ev = pd.read_csv(tables, index_col=0)
+    NAME = {("individual", "DPO"): "our DPO", ("individual", "Rq-only"): "Rq-only", ("individual", "Mt-only"): "Mt-only",
+            ("individual", "Ra-only"): "Ra-only", ("sequential", "Rq-bias"): "HiPO 1 Rq-bias", ("sequential", "Mt-bias"): "HiPO 2 Mt-bias",
+            ("sequential", "Ra-bias"): "HiPO 3 Ra-bias", ("sequential", "full-bias"): "HiPO 4 full-bias",
+            ("sequential", "balanced"): "HiPO 5 balanced", ("sft", "SFT"): "our SFT"}
+    k = epochs[epochs.kept].copy()
+    k["model"] = [NAME.get((m, n)) for m, n in zip(k.method, k.name)]
+    joined = ev.join(k.set_index("model")[["epoch", "holdout_loss", "held_Rq", "held_Mt", "held_Ra", "held_full"]], how="left")
+    # SFT has no segment losses, and its held-out loss is in nats per token, not a DPO loss
+    joined.loc["our SFT", ["held_Rq", "held_Mt", "held_Ra", "held_full"]] = np.nan
+    show = ["family", "epoch", "holdout_loss", "held_full", "acc GSM8K", "acc MATH-500", "acc Gaokao-2023-EN",
+            "acc MinervaMath", "acc AIME-24", "acc mean", "mean judge", "median_chars", "rq_mt_ra_format", "cut_off"]
+    display(joined[[c for c in show if c in joined]].round(3))
+
+    order = list(ev.index)
+    colors = {"AllenAI": TEXT2, "our baselines": BLUE, "single segment": ORANGE, "HiPO sequential": AQUA}
+    fig, ax = plt.subplots(figsize=(10, 4.6))
+    y = np.arange(len(order))[::-1]
+    ax.barh(y, ev["acc mean"], height=0.62, color=[colors[f] for f in ev.family])
+    for yi, v in zip(y, ev["acc mean"]):
+        ax.text(v + 0.4, yi, f"{v:.1f}", va="center", fontsize=9)
+    ax.set_yticks(y, order)
+    ax.set_xlabel("re-graded accuracy, mean over 5 benchmarks (%)")
+    ax.set_title("Benchmark accuracy of every model", loc="left")
+    ax.grid(axis="y", visible=False)
+    handles = [plt.Rectangle((0, 0), 1, 1, color=c) for c in colors.values()]
+    ax.legend(handles, colors.keys(), loc="center left", bbox_to_anchor=(1.01, 0.5), fontsize=8.5)
+    fig.tight_layout()
+else:
+    print("no analysis_tables.csv yet: run analysis.ipynb first")"""),
 ]
 
 nb = nbf.v4.new_notebook(cells=cells, metadata={"kernelspec": {"name": "python3", "display_name": "Python 3"}})

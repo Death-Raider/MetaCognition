@@ -145,6 +145,8 @@ def main():
     parser.add_argument("--runners", help="comma-separated methods to train, e.g. individual (default: all)")
     parser.add_argument("--only", help="eval: just these models, comma-separated repo suffixes after --hf-prefix "
                         "(e.g. individual-1-Rq-only), without the base model and baselines (already scored)")
+    parser.add_argument("--eval-prompt", help="eval: 'zero-shot' (each benchmark's own prompt) or a prompt file "
+                        "relative to the repo, e.g. Stage_5_HiPO_1Pass/instructions/instruction.txt (default: few-shot)")
     parser.add_argument("--phase", choices=["all", "train", "eval"], default="all",
                         help="train: train and upload, then DONE (for a big GPU); "
                              "eval: evaluate the base model and every uploaded model from the Hub (for a small GPU)")
@@ -152,7 +154,8 @@ def main():
     if args.phase == "eval":
         if args.only:
             args.skip_reference = True  # the base model stays the tokenizer fallback
-            return evaluate(args, [f"{args.hf_prefix}-{s}" for s in args.only.split(",")])
+            # a name with "/" is a full Hub repo (a baseline); otherwise a suffix after --hf-prefix
+            return evaluate(args, [s if "/" in s else f"{args.hf_prefix}-{s}" for s in args.only.split(",")])
         return evaluate(args, hub_models(args.hf_prefix))
     if args.phase == "train" and args.no_upload:
         parser.error("--phase train uploads the models for the eval pod; drop --no-upload")
@@ -240,12 +243,15 @@ def hub_models(prefix):
 def evaluate(args, models):
     WORK.mkdir(parents=True, exist_ok=True)
     models = ([] if getattr(args, "skip_reference", False) else [args.base_model, *args.baselines]) + models
-    log(f"evaluating {len(models)} models" + (" in the chat template" if CONFIG.chat_template else ""))
+    log(f"evaluating {len(models)} models" + (" in the chat template" if CONFIG.chat_template else "")
+        + f", prompt: {args.eval_prompt or 'few-shot'}")
     update_status(phase="evaluating", models=len(models))
     code = run([sys.executable, "-u", "-m", "Experimental.eval_models", "--models", *models,
                 "--out", str(WORK / "final_results"), "--limit", str(args.eval_limit),
                 "--batch-size", str(args.eval_batch_size), "--no-judge", "--delete-cache",
-                "--tokenizer", args.base_model, *(["--chat-template"] if CONFIG.chat_template else [])],
+                "--tokenizer", args.base_model, *(["--chat-template"] if CONFIG.chat_template else []),
+                *(["--zero-shot"] if args.eval_prompt == "zero-shot" else
+                  ["--prompt-file", args.eval_prompt] if args.eval_prompt else [])],
                WORK / "eval.log")
     log(f"evaluation exit {code}")
     update_status(phase="done", eval_exit=code)
